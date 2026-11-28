@@ -2514,6 +2514,56 @@ function isVendorPersonnel_(learner, context) {
   return false;
 }
 
+/**
+ * 判定是否為生醫轉譯研究中心或轉譯中心編制人員
+ * @param {Object} learner - 學員物件
+ * @param {Object} [context] - 上下文物件
+ * @returns {boolean}
+ */
+function isTranslationCenterPersonnel_(learner, context) {
+  if (!learner) return false;
+  const isTransl = (str) => {
+    const s = String(str || '').trim();
+    if (!s) return false;
+    return (
+      s === '轉譯中心' ||
+      s === '生醫轉譯研究中心' ||
+      s.includes('轉譯中心') ||
+      s.includes('生醫轉譯')
+    );
+  };
+
+  // 1. 檢查人員主檔 C 欄狀態
+  if (isTransl(learner.personnelStatus)) return true;
+
+  // 2. 檢查工作地點 (H 欄)
+  if (isTransl(learner.location)) return true;
+
+  // 3. 檢查主職組別名稱與職稱
+  if (isTransl(learner.assignmentOrgName) || isTransl(learner.assignmentTitle)) return true;
+
+  // 4. 檢查 learner 本身的 assignments
+  if (Array.isArray(learner.assignments)) {
+    for (let i = 0; i < learner.assignments.length; i += 1) {
+      const asgn = learner.assignments[i];
+      if (isTransl(asgn.orgName || asgn.name) || isTransl(asgn.title)) return true;
+    }
+  }
+
+  // 5. 檢查 context.assignments (全域職務配置)
+  if (context && Array.isArray(context.assignments)) {
+    const normEmail = normalizeEmail_(learner.email);
+    for (let i = 0; i < context.assignments.length; i += 1) {
+      const asgn = context.assignments[i];
+      if (normalizeEmail_(asgn.email) === normEmail) {
+        if (isTransl(asgn.orgName || asgn.name) || isTransl(asgn.title)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function formatChineseDeadlineDate_(dateStr) {
   const safeStr = String(dateStr || '').trim();
   if (!safeStr) return '8 月 30 日';
@@ -3755,6 +3805,9 @@ function selectMentionRecipients_(context, payload) {
     if (payload && payload.excludeVendor && typeof isVendorPersonnel_ === 'function' && isVendorPersonnel_(learner, context)) {
       reasons.push('排除委外廠商');
     }
+    if (typeof isTranslationCenterPersonnel_ === 'function' && isTranslationCenterPersonnel_(learner, context)) {
+      reasons.push('排除轉譯中心');
+    }
 
     if (reasons.length > 0) {
       if (!reasons.includes('非層級1~4行政長官主管') && !reasons.includes('已完成訓練')) {
@@ -3823,6 +3876,7 @@ function selectMentionOrgGroupRecipients_(context, payload) {
     if (payload && payload.excludeOutsideLocation && isOutsideLocation_(learner.location)) reasons.push('排除outside');
     if (payload && payload.excludeEthicsCommittee && typeof isEthicsCommitteeMember_ === 'function' && isEthicsCommitteeMember_(learner, context)) reasons.push('排除倫理委員會');
     if (payload && payload.excludeVendor && typeof isVendorPersonnel_ === 'function' && isVendorPersonnel_(learner, context)) reasons.push('排除委外廠商');
+    if (typeof isTranslationCenterPersonnel_ === 'function' && isTranslationCenterPersonnel_(learner, context)) reasons.push('排除轉譯中心');
 
     const orgCode = resolveLearnerLevel5OrgCode_(learner, context, targetOrgCodeSet);
     if (!orgCode && !reasons.includes('行政高層主管排除')) reasons.push('非層級5之後組別');
@@ -3880,15 +3934,16 @@ function selectMentionOrgGroupRecipients_(context, payload) {
 
     const leads = resolveOrgGroupLeadRecipients_(orgCode, context, group.allMembers);
     let finalLeads = leads || [];
-    if (payload && payload.excludeVendor) {
-      finalLeads = finalLeads.filter(lead => {
-        const leadLearner = (context.learners || []).find(l => normalizeEmail_(l.email) === normalizeEmail_(lead.email));
+    finalLeads = finalLeads.filter(lead => {
+      const leadLearner = (context.learners || []).find(l => normalizeEmail_(l.email) === normalizeEmail_(lead.email));
+      if (leadLearner && typeof isTranslationCenterPersonnel_ === 'function' && isTranslationCenterPersonnel_(leadLearner, context)) return false;
+      if (payload && payload.excludeVendor) {
         if (leadLearner && typeof isVendorPersonnel_ === 'function' && isVendorPersonnel_(leadLearner, context)) return false;
         const s = String(lead.title || '') + String(lead.name || '');
         if (s.includes('委外') || s.includes('廠商')) return false;
-        return true;
-      });
-    }
+      }
+      return true;
+    });
 
     if (isInitial) {
       const leadEmailSet = new Set(finalLeads.map(lead => normalizeEmail_(lead.email)));
@@ -4778,6 +4833,9 @@ function getTrainingReportExportData(payload) {
       if (excludeVendor && typeof isVendorPersonnel_ === 'function' && isVendorPersonnel_(learner, context)) {
         return false;
       }
+      if (typeof isTranslationCenterPersonnel_ === 'function' && isTranslationCenterPersonnel_(learner, context)) {
+        return false;
+      }
       return true;
     });
 
@@ -4843,7 +4901,8 @@ function getTrainingReportExportData(payload) {
       ['排除育嬰假', excludeParentalLeave ? '是' : '否'],
       ['排除 outside', excludeOutsideLocation ? '是' : '否'],
       ['排除倫理委員會', excludeEthicsCommittee ? '是' : '否'],
-      ['排除委外廠商', excludeVendor ? '是' : '否']
+      ['排除委外廠商', excludeVendor ? '是' : '否'],
+      ['排除轉譯中心', '是（自動排除）']
     ];
 
     const d = new Date();
