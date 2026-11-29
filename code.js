@@ -6682,10 +6682,17 @@ function readCourseDrafts_(sheet) {
   if (count < 1) return drafts;
   const rows = sheet.getRange(2, 1, count, COURSE_DRAFT_HEADERS.length).getValues();
   rows.forEach(([id, revision, metadata, question]) => {
-    if (metadata) drafts.set(id, { metadata: JSON.parse(metadata), questions: [] });
+    if (metadata) drafts.set(id, { metadata: JSON.parse(metadata), questions: [], initialRequired: [], requiredEmails: [] });
     const draft = drafts.get(id);
     if (!draft || draft.metadata.revision !== revision) throw new Error('課程草稿版本紀錄不完整。');
-    if (question) draft.questions.push(JSON.parse(question));
+    if (!question) return;
+    const value = JSON.parse(question);
+    if (Array.isArray(value)) {
+      draft.questions.push(value);
+    } else {
+      if (value.initial) draft.initialRequired.push(value.email);
+      if (value.required) draft.requiredEmails.push(value.email);
+    }
   });
   return drafts;
 }
@@ -6697,6 +6704,8 @@ function courseDraftSheet_() {
 function describeCourseDraft_(draft) {
   return {
     ...draft.metadata,
+    initialRequired: draft.initialRequired,
+    requiredEmails: draft.requiredEmails,
     enabled: draft.questions.filter((row) => isEnabledQuestion_(row[1])).length
   };
 }
@@ -6742,6 +6751,7 @@ function updateCourseDraft_(payload, update) {
     }
     const next = update(current);
     const metadata = {
+      ...(current && current.metadata),
       ...next.metadata,
       courseId: current ? current.metadata.courseId : Utilities.getUuid(),
       revision: current ? current.metadata.revision + 1 : 1,
@@ -6752,12 +6762,21 @@ function updateCourseDraft_(payload, update) {
     next.questions.forEach((row) => {
       rows.push([metadata.courseId, metadata.revision, '', JSON.stringify(row)]);
     });
+    const initialRequired = next.initialRequired ?? current?.initialRequired ?? [];
+    const requiredEmails = next.requiredEmails ?? current?.requiredEmails ?? [];
+    const initial = new Set(initialRequired);
+    const required = new Set(requiredEmails);
+    new Set([...initial, ...required]).forEach((email) => {
+      rows.push([metadata.courseId, metadata.revision, '', JSON.stringify({
+        email, initial: initial.has(email), required: required.has(email)
+      })]);
+    });
     if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
     const lastRow = sheet.getLastRow();
     if (!lastRow) rows.unshift(COURSE_DRAFT_HEADERS);
     sheet.getRange(lastRow + 1, 1, rows.length, COURSE_DRAFT_HEADERS.length).setValues(rows);
     if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
-    return describeCourseDraft_({ metadata, questions: next.questions });
+    return describeCourseDraft_({ metadata, questions: next.questions, initialRequired, requiredEmails });
   } finally {
     lock.releaseLock();
   }
@@ -6850,5 +6869,91 @@ function applyCourseQuestions(payload) {
     const { summary, questions } = mergeCourseQuestions_(draft, payload);
     if (summary.errors.length) throw new Error('題庫有錯誤，請先修正預覽所列項目。');
     return { metadata: draft.metadata, questions };
+  });
+}
+
+function readCourseRoster_() {
+  const master = getMasterSpreadsheet_();
+  const people = readPersonnelRecords_(getRequiredSheet_(master, STATION_EDITOR_CONFIG.personnelSheetName))
+    .filter((person) => person.status !== '離職');
+  const assignments = readAssignmentsFromSheet_(getRequiredSheet_(master, STATION_EDITOR_CONFIG.assignmentSheetName));
+  const roster = new Map(people.map((person) => [person.email, {
+    email: person.email, name: person.name, assignments: []
+  }]));
+  assignments.forEach(({ email, orgCode, orgName, title }) => {
+    const learner = roster.get(email);
+    if (learner) learner.assignments.push({ orgCode, orgName, title });
+  });
+  return Array.from(roster.values()).sort((a, b) => a.email.localeCompare(b.email));
+}
+
+function getCourseRosterOptions() {
+  requireCourseAdmin_();
+  return readCourseRoster_();
+}
+
+function selectCourseRoster_(selection) {
+  if (selection.mode === 'optional') return [];
+  if (selection.mode !== 'all' && selection.mode !== 'selected') {
+    throw new Error('請選擇必修名單類型。');
+  }
+  const people = readCourseRoster_();
+  if (selection.mode === 'all') return people;
+  const emails = new Set((selection.emails || []).map(normalizeEmail_));
+  const units = new Set((selection.unitCodes || []).map(normalizeOrgCode_));
+  const titles = new Set(selection.titles || []);
+  const selected = people.filter((person) => emails.has(person.email) ||
+    person.assignments.some((assignment) => units.has(normalizeOrgCode_(assignment.orgCode)) ||
+      titles.has(assignment.title)));
+  if (!selected.length) throw new Error('指定條件沒有符合的必修名單。');
+  return selected;
+}
+
+function previewCourseRoster(payload) {
+  requireCourseAdmin_();
+  const draft = readCourseDrafts_(courseDraftSheet_()).get(payload.courseId);
+  requireDraftRevision_(draft, payload.expectedRevision);
+  if (draft.metadata.publishedRevision) {
+    throw new Error('課程已發布，請使用名單增減功能。');
+  }
+  return selectCourseRoster_(payload).map(({ email, name }) => ({ email, name }));
+}
+
+function publishCourse(payload) {
+  return updateCourseDraft_(payload, (draft) => {
+    requireDraftRevision_(draft, payload.expectedRevision);
+    const enabled = draft.questions.filter((row) => isEnabledQuestion_(row[1])).length;
+    if (enabled < draft.metadata.questionCount) throw new Error('啟用題數不足，未達抽題設定。');
+    const metadata = { publishedRevision: draft.metadata.revision + 1, lastAction: 'publish' };
+    if (draft.metadata.publishedRevision) return { metadata, questions: draft.questions };
+    const requiredEmails = selectCourseRoster_(payload).map((person) => person.email);
+    const confirmed = Array.isArray(payload.confirmedEmails) ? [...payload.confirmedEmails].sort() : null;
+    if (!confirmed || JSON.stringify(confirmed) !== JSON.stringify([...requiredEmails].sort())) {
+      throw new Error('必修名單已變更，請重新預覽確認。');
+    }
+    return { metadata, questions: draft.questions, initialRequired: requiredEmails, requiredEmails };
+  });
+}
+
+function adjustCourseRequired(payload) {
+  return updateCourseDraft_(payload, (draft) => {
+    requireDraftRevision_(draft, payload.expectedRevision);
+    if (!draft.metadata.publishedRevision) throw new Error('請先發布課程。');
+    const email = normalizeEmail_(payload.email);
+    if (!email || typeof payload.required !== 'boolean') throw new Error('請指定學員及調整方式。');
+    const required = new Set(draft.requiredEmails);
+    if (payload.required) {
+      if (!readCourseRoster_().some((person) => person.email === email)) {
+        throw new Error('指定學員不在現有訓練名冊。');
+      }
+      required.add(email);
+    } else {
+      required.delete(email);
+    }
+    return {
+      metadata: { lastAction: payload.required ? 'required_added' : 'required_removed', changedEmail: email },
+      questions: draft.questions,
+      requiredEmails: [...required].sort()
+    };
   });
 }

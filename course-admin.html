@@ -46,6 +46,37 @@
     <p id="summary" aria-live="polite"></p>
     <ul id="errors"></ul>
   </section>
+  <section id="publication" hidden aria-labelledby="publication-heading">
+    <h2 id="publication-heading">發布與必修名單</h2>
+    <p id="publication-state"></p>
+    <div id="initial-roster">
+      <label>必修對象 <select id="roster-mode">
+        <option value="optional">全員選修</option>
+        <option value="all">全員必修</option>
+        <option value="selected">指定對象必修</option>
+      </select></label>
+      <div id="selection" hidden>
+        <label>個別學員 <select id="roster-people" multiple size="4"></select></label>
+        <label>單位 <select id="roster-units" multiple size="4"></select></label>
+        <label>職務 <select id="roster-titles" multiple size="4"></select></label>
+      </div>
+      <button id="preview-roster" type="button">預覽名單</button>
+    </div>
+    <p id="roster-summary" aria-live="polite"></p>
+    <details id="roster-details" hidden>
+      <summary>查看必修對象</summary>
+      <ul id="roster-list"></ul>
+    </details>
+    <button id="publish" type="button" disabled>確認發布</button>
+    <form id="adjust-roster" hidden>
+      <label>學員信箱 <input name="email" type="email" required></label>
+      <label>修課義務 <select name="action">
+        <option value="add">補列必修</option>
+        <option value="remove">移除必修</option>
+      </select></label>
+      <button type="submit">更新必修對象</button>
+    </form>
+  </section>
 </main>
 <script>
   const form = document.getElementById('course');
@@ -58,6 +89,18 @@
   const message = document.getElementById('message');
   const summary = document.getElementById('summary');
   const errors = document.getElementById('errors');
+  const publication = document.getElementById('publication');
+  const rosterMode = document.getElementById('roster-mode');
+  const peopleSelect = document.getElementById('roster-people');
+  const unitSelect = document.getElementById('roster-units');
+  const titleSelect = document.getElementById('roster-titles');
+  const rosterSummary = document.getElementById('roster-summary');
+  const rosterList = document.getElementById('roster-list');
+  const rosterDetails = document.getElementById('roster-details');
+  const publish = document.getElementById('publish');
+  const adjust = document.getElementById('adjust-roster');
+  const previewRoster = document.getElementById('preview-roster');
+  let confirmedRoster = null;
   let drafts = [];
   let active = null;
   let importPayload = null;
@@ -77,6 +120,8 @@
     worksheet.disabled = busy;
     preview.disabled = busy || !active || !fileInput.files.length;
     apply.disabled = busy || !importPayload;
+    publication.querySelectorAll('input, select, button').forEach((control) => { control.disabled = busy; });
+    publish.disabled = busy || !active || (!active.publishedRevision && !confirmedRoster);
   }
 
   async function run(action) {
@@ -120,6 +165,7 @@
     videoPreview.hidden = !active;
     if (active) videoPreview.href = active.videoUrl;
     resetFile();
+    renderPublication();
     if (active) summary.textContent = `目前有 ${active.enabled} 題啟用。`;
   }
 
@@ -186,6 +232,89 @@
     await reload(saved.courseId);
     return '題庫已合併。';
   }));
+  function renderRoster(names) {
+    rosterList.replaceChildren(...names.map((name) => {
+      const item = document.createElement('li');
+      item.textContent = name;
+      return item;
+    }));
+    rosterDetails.hidden = names.length === 0;
+    rosterSummary.textContent = `必修 ${names.length} 人`;
+  }
+
+  function renderPublication() {
+    confirmedRoster = null;
+    publication.hidden = !active;
+    if (!active) return;
+    const published = Boolean(active.publishedRevision);
+    document.getElementById('publication-state').textContent = published
+      ? `目前發布版本 ${active.publishedRevision}`
+      : '尚未發布';
+    document.getElementById('initial-roster').hidden = published;
+    adjust.hidden = !published;
+    publish.textContent = published ? '發布目前草稿版本' : '確認發布';
+    rosterSummary.textContent = '';
+    rosterDetails.hidden = true;
+    if (published) renderRoster(active.requiredEmails);
+    updateControls();
+  }
+
+  function selectedValues(select) {
+    return Array.from(select.selectedOptions, (option) => option.value);
+  }
+
+  function draftVersion() {
+    return { courseId: active.courseId, expectedRevision: active.revision };
+  }
+
+  [rosterMode, peopleSelect, unitSelect, titleSelect].forEach((control) => {
+    control.addEventListener('change', () => {
+      confirmedRoster = null;
+      rosterDetails.hidden = true;
+      rosterSummary.textContent = '';
+      updateControls();
+    });
+  });
+  rosterMode.addEventListener('change', () => {
+    const scope = document.getElementById('selection');
+    scope.hidden = rosterMode.value !== 'selected';
+    if (scope.hidden || peopleSelect.options.length) return;
+    run(async () => {
+      const people = await rpc('getCourseRosterOptions', null);
+      const assignments = people.flatMap((person) => person.assignments);
+      const units = new Map(assignments.filter((entry) => entry.orgCode)
+        .map(({ orgCode, orgName }) => [orgCode, orgName || orgCode]));
+      const titles = [...new Set(assignments.map((entry) => entry.title).filter(Boolean))].sort();
+      peopleSelect.replaceChildren(...people.map((person) => new Option(`${person.name} ${person.email}`, person.email)));
+      unitSelect.replaceChildren(...Array.from(units, ([code, name]) => new Option(`${name}（${code}）`, code)));
+      titleSelect.replaceChildren(...titles.map((title) => new Option(title, title)));
+    });
+  });
+  previewRoster.addEventListener('click', () => run(async () => {
+    confirmedRoster = null;
+    const selection = { ...draftVersion(), mode: rosterMode.value, emails: selectedValues(peopleSelect),
+      unitCodes: selectedValues(unitSelect), titles: selectedValues(titleSelect) };
+    const people = await rpc('previewCourseRoster', selection);
+    confirmedRoster = { ...selection, confirmedEmails: people.map((person) => person.email) };
+    renderRoster(people.map((person) => `${person.name} ${person.email}`));
+  }));
+  publish.addEventListener('click', () => run(async () => {
+    const result = await rpc('publishCourse', active.publishedRevision ? draftVersion() : confirmedRoster);
+    await reload(result.courseId);
+    return '課程已發布。';
+  }));
+  adjust.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const fields = new FormData(adjust);
+    run(async () => {
+      const result = await rpc('adjustCourseRequired', { ...draftVersion(), email: fields.get('email'),
+        required: fields.get('action') === 'add' });
+      await reload(result.courseId);
+      adjust.reset();
+      return '必修名單已更新。';
+    });
+  });
+
   run(() => reload());
 </script>
 </body>

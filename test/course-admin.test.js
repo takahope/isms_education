@@ -12,12 +12,19 @@ const question = (id, prompt, enabled = '是') =>
 function fixture() {
   let principal = 'admin@example.test';
   const sheets = new Map();
+  const staff = [['信箱', '姓名', '狀態'], ['a@example.test', '甲', '在職'], ['b@example.test', '乙', '在職']];
+  const assignments = [['信箱'], ['a@example.test', '甲', 'UNIT', '單位', '職員']];
   const context = vm.createContext({
+    ENV: { MASTER_SHEET_ID: 'fixture' },
     Session: { getActiveUser: () => ({ getEmail: () => principal }) },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: () => 'admin@example.test, partner@example.test'
     }) },
-    SpreadsheetApp: { getActiveSpreadsheet: () => ({
+    SpreadsheetApp: { openById: () => ({
+      getSheetByName: (name) => ({
+        getDataRange: () => ({ getDisplayValues: () => name === '人員主檔' ? staff : assignments })
+      })
+    }), getActiveSpreadsheet: () => ({
       getSheetByName: (name) => sheets.get(name),
       insertSheet: (name) => {
         const rows = [];
@@ -37,6 +44,7 @@ function fixture() {
   });
   vm.runInContext(source, context);
   return {
+    staff,
     as: (email) => { principal = email; },
     call: (name, payload) => {
       context.payload = payload;
@@ -80,4 +88,29 @@ test('both formats preview the same merge and invalid rows leave the draft intac
   assert.equal(errors.errors[0].row, 3);
   assert.throws(() => f.call('applyCourseQuestions', { ...updatedInput, rows: [headers, question('', '空白')] }), /題庫/);
   assert.equal(f.call('listCourseDrafts')[0].revision, applied.revision);
+});
+
+
+test('publication checks question count and confirmed roster, preserving later edits separately', () => {
+  const f = fixture();
+  const draftVersion = f.call('saveCourseDraft', { ...draft, questionCount: 1 });
+  const input = { courseId: draftVersion.courseId, expectedRevision: draftVersion.revision };
+  assert.throws(() => f.call('publishCourse', { ...input, mode: 'all', confirmedEmails: [] }), /抽題/);
+  const bank = f.call('applyCourseQuestions', { ...input, rows: [headers, question('001', '甲')] });
+  const selection = { ...input, expectedRevision: bank.revision,
+    mode: 'selected', unitCodes: ['UNIT'], emails: ['a@example.test'] };
+  const preview = f.call('previewCourseRoster', selection);
+  assert.deepEqual(preview.map((person) => person.email), ['a@example.test']);
+  assert.throws(() => f.call('publishCourse', { ...selection, confirmedEmails: [] }), /名單/);
+  const published = f.call('publishCourse', { ...selection, confirmedEmails: preview.map((p) => p.email) });
+  f.staff.push(['c@example.test', '丙', '在職']);
+  const mutation = { courseId: published.courseId, expectedRevision: published.revision };
+  const added = f.call('adjustCourseRequired', { ...mutation, email: 'b@example.test', required: true });
+  assert.deepEqual(added.initialRequired, ['a@example.test']);
+  assert.deepEqual(added.requiredEmails, ['a@example.test', 'b@example.test']);
+  const removed = f.call('adjustCourseRequired', {
+    ...mutation, expectedRevision: added.revision, email: 'a@example.test', required: false
+  });
+  assert.deepEqual(removed.requiredEmails, ['b@example.test']);
+  assert.deepEqual(removed.initialRequired, ['a@example.test']);
 });
