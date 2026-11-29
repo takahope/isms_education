@@ -15,6 +15,47 @@ const QUIZ_CONFIG = {
   cacheSeconds: 6 * 60 * 60
 };
 
+const LEGACY_LEARNER_COURSE = Object.freeze({
+  courseId: 'legacy-isms-training',
+  title: '臺灣人體生物資料庫資訊安全暨個人資料保護政策規範與案例分享',
+  videoId: 'I7qmDmcG8oQ',
+  requiredWatchSeconds: 3600
+});
+
+function getLearnerCourses(payload) {
+  const course = LEGACY_LEARNER_COURSE;
+  try {
+    const auth = payload && payload.authContext;
+    if (auth && auth.isShadowAuth && (!auth.op || !auth.auth)) {
+      return { success: false, message: '請重新確認登入身分。' };
+    }
+    const identity = resolveAuthenticatedUser_(payload, course.title);
+    if (!identity.email) return { success: false, message: '請先確認登入身分。' };
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const progress = findProgressRow_(ss.getSheetByName(QUIZ_CONFIG.progressSheetName),
+      identity.email, course.videoId);
+    const attempts = readCourseAttemptRows_(ss, identity.email, course.title).map((row) => ({
+      date: String(row[0] || '').trim(),
+      score: row[4] === '' ? null : Number(row[4]),
+      passed: String(row[5] || '').trim() === '通過'
+    }));
+    const firstPass = attempts.find((attempt) => attempt.passed);
+    const watchedSeconds = Math.max(0, Number(progress && progress.watchedSecondsCount) || 0);
+    const status = firstPass ? 'completed'
+      : watchedSeconds >= course.requiredWatchSeconds ? 'assessment_pending' : 'watching';
+    const entry = { ...course, watchedSeconds, status };
+    return {
+      success: true,
+      available: firstPass ? [] : [entry],
+      completed: firstPass ? [{ ...entry, completedAt: firstPass.date, attempts }] : []
+    };
+  } catch (error) {
+    console.error('載入個人課程清單失敗:', error);
+    return { success: false, message: '無法載入個人課程，請重試。' };
+  }
+}
+
 const STATION_EDITOR_CONFIG = {
   personnelSheetName: '人員主檔',
   orgSheetName: '組織架構樹',
@@ -1349,29 +1390,13 @@ function getCourseCompletionStatus_(userEmail, videoTitle) {
     return buildTrainingStatusSummary_('not_attempted');
   }
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(QUIZ_CONFIG.trainingRecordSheetName);
-  if (!sheet) {
-    return buildTrainingStatusSummary_('not_attempted');
-  }
-
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) {
-    return buildTrainingStatusSummary_('not_attempted');
-  }
-
-  const rows = sheet.getRange(2, 1, lastRow - 1, 6).getDisplayValues();
+  const rows = readCourseAttemptRows_(SpreadsheetApp.getActiveSpreadsheet(),
+    normalizedUserEmail, normalizedVideoTitle);
   let attemptCount = 0;
   let latestPassedAt = '';
   let hasPassed = false;
 
   rows.forEach((row) => {
-    const recordEmail = normalizeEmail_(row[2]);
-    const recordVideoTitle = String(row[3] || '').trim();
-    if (recordEmail !== normalizedUserEmail || recordVideoTitle !== normalizedVideoTitle) {
-      return;
-    }
-
     attemptCount += 1;
     if (String(row[5] || '').trim() === '通過') {
       hasPassed = true;
@@ -1389,6 +1414,14 @@ function getCourseCompletionStatus_(userEmail, videoTitle) {
     return buildTrainingStatusSummary_('attempted_not_passed', { attemptCount });
   }
   return buildTrainingStatusSummary_('not_attempted');
+}
+
+function readCourseAttemptRows_(spreadsheet, email, title) {
+  const sheet = spreadsheet.getSheetByName(QUIZ_CONFIG.trainingRecordSheetName);
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  if (count < 1) return [];
+  return sheet.getRange(2, 1, count, 6).getDisplayValues().filter((row) =>
+    normalizeEmail_(row[2]) === email && String(row[3] || '').trim() === title);
 }
 
 function buildTrainingStatusSummary_(state, options) {

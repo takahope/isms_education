@@ -1919,11 +1919,20 @@
           <div class="station-overview-summary hidden" id="station-overview-summary"></div>
         </div>
         <p class="result-desc">請確認您的帳號、職務無誤後再開始本次訓練，包含一段核心觀念影片，以及課後評量測驗。</p>
-        <button id="start-training-btn" type="button" onclick="startTraining()" class="btn btn-primary">開始觀看影片</button>
+        <button id="start-training-btn" type="button" onclick="openLearnerCourses()" class="btn btn-primary">進入課程清單</button>
+      </div>
+
+      <div id="step-courses" class="hidden">
+        <h2>我的課程</h2>
+        <h3>可上課</h3>
+        <div id="available-courses"></div>
+        <h3>已完成</h3>
+        <div id="completed-courses"></div>
       </div>
 
       <!-- Step 2: Video -->
       <div id="step-video" class="hidden">
+        <button type="button" class="btn btn-secondary" onclick="openLearnerCourses()">返回課程清單</button>
         <h2 style="font-size: 1.25rem; font-weight: 600; margin-bottom: 8px;">請完整觀看以下影片</h2>
         <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-bottom: 16px;">您可自行調整影片時間軸與觀看段落，觀看時間達一定時間後進行課後評量，評量通過後可取得每年三小時之時數。</p>
         
@@ -1995,6 +2004,7 @@
         <h2 id="result-title" class="result-title"></h2>
         <p id="result-msg" class="result-desc"></p>
         <div class="quiz-actions">
+          <button type="button" class="btn btn-secondary" onclick="openLearnerCourses()">返回課程清單</button>
           <button id="retry-quiz-btn" type="button" onclick="retryQuiz()" class="btn btn-secondary hidden">重新測驗</button>
         </div>
       </div>
@@ -2476,7 +2486,7 @@
         }
       } else {
         startTrainingBtn.disabled = false;
-        startTrainingBtn.textContent = '開始觀看影片';
+        startTrainingBtn.textContent = '進入課程清單';
         if (welcomeDescEl) {
           welcomeDescEl.textContent = '請確認您的帳號、職務無誤後再開始本次訓練，包含一段核心觀念影片，以及課後評量測驗。';
         }
@@ -4766,7 +4776,7 @@
     }
 
     function showSection(sectionId) {
-      ['step-loading', 'step-welcome', 'step-video', 'step-quiz', 'step-finish'].forEach((id) => {
+      ['step-loading', 'step-welcome', 'step-courses', 'step-video', 'step-quiz', 'step-finish'].forEach((id) => {
         document.getElementById(id).classList.add('hidden');
       });
       document.getElementById(sectionId).classList.remove('hidden');
@@ -5119,6 +5129,77 @@
       }
     }
 
+    let viewingCompletedCourse = false;
+
+    async function openLearnerCourses() {
+      const button = document.getElementById('start-training-btn');
+      button.disabled = true;
+      if (player && typeof player.pauseVideo === 'function') player.pauseVideo();
+      try {
+        const courses = await callServer('getLearnerCourses', {});
+        if (!courses || !courses.success) {
+          throw new Error(courses?.message || '無法載入個人課程。');
+        }
+        renderLearnerCourses('available-courses', courses.available);
+        renderLearnerCourses('completed-courses', courses.completed);
+        showSection('step-courses');
+      } catch (error) {
+        Swal.fire('課程載入失敗', error.message, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function renderLearnerCourses(containerId, courses) {
+      const container = document.getElementById(containerId);
+      container.replaceChildren();
+      if (!courses.length) {
+        container.textContent = '目前沒有課程';
+        return;
+      }
+      courses.forEach((course) => {
+        const article = document.createElement('article');
+        const title = document.createElement('h4');
+        title.textContent = course.title;
+        article.appendChild(title);
+
+        const completed = course.status === 'completed';
+        const assessmentPending = course.status === 'assessment_pending';
+        const status = document.createElement('p');
+        status.textContent = completed ? `完成日期：${course.completedAt}`
+          : assessmentPending ? '待通過評量'
+          : `已觀看 ${formatTime(course.watchedSeconds)}／${formatTime(course.requiredWatchSeconds)}`;
+        article.appendChild(status);
+
+        if (completed) {
+          const history = document.createElement('ul');
+          history.setAttribute('aria-label', '評量紀錄');
+          course.attempts.forEach((attempt) => {
+            const item = document.createElement('li');
+            const score = attempt.score === null ? '無分數' : `${attempt.score} 分`;
+            item.textContent = `${attempt.date} · ${score} · ${attempt.passed ? '通過' : '未通過'}`;
+            history.appendChild(item);
+          });
+          article.appendChild(history);
+        }
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-primary';
+        button.textContent = completed ? '重播影片' : assessmentPending ? '進行評量' : '觀看影片';
+        button.addEventListener('click', () => {
+          viewingCompletedCourse = completed;
+          if (assessmentPending) {
+            proceedToQuiz({ syncProgress: false });
+          } else {
+            startTraining();
+          }
+        });
+        article.appendChild(button);
+        container.appendChild(article);
+      });
+    }
+
     async function startTraining() {
       resetProgressState();
       setLoadingMessage(VIDEO_LOADING_MESSAGE);
@@ -5270,7 +5351,7 @@
       if (currentTime >= REQUIRED_WATCH_TIME_SEC) {
         fillEl.classList.add('success');
         textEl.classList.add('success');
-        btnQuiz.classList.remove('hidden');
+        btnQuiz.classList.toggle('hidden', viewingCompletedCourse);
         if (canShowEasterEgg) {
           easterEggBtn.classList.remove('hidden');
           keepEasterEggButtonInViewport();
@@ -5285,12 +5366,13 @@
       }
     }
 
-    function proceedToQuiz() {
+    function proceedToQuiz({ syncProgress = true } = {}) {
+      if (viewingCompletedCourse) return;
       if (player && typeof player.pauseVideo === 'function') player.pauseVideo();
       clearInterval(checkProgressInterval);
       previousTrackedPosition = null;
       clearTimeout(idleTimeout);
-      scheduleProgressSync('proceed_to_quiz', { force: true, silent: true });
+      if (syncProgress) scheduleProgressSync('proceed_to_quiz', { force: true, silent: true });
       showSection('step-quiz');
       closeReplayWindow();
       loadQuizQuestions();
