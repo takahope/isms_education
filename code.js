@@ -73,6 +73,17 @@ const SHEET_HEADERS = {
 // 1. 發佈為 Web App 時的進入點 (支援 ?page=stats 簡易統計頁面, ?page=mention 通知頁面, ?op=...&auth=... 免登入專屬連結)
 function doGet(e) {
   const page = e && e.parameter && e.parameter.page ? String(e.parameter.page).trim().toLowerCase() : '';
+  if (page === 'course-admin') {
+    try {
+      requireCourseAdmin_();
+    } catch (_) {
+      return HtmlService.createHtmlOutput('您沒有課程管理權限。').setTitle('課程管理');
+    }
+    return HtmlService.createHtmlOutputFromFile('course-admin')
+      .setTitle('課程管理')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  }
+
   if (page === 'mention') {
     const viewerEmail = getCurrentUserEmail();
     if (!canAccessMention_(viewerEmail)) {
@@ -6650,4 +6661,194 @@ function executeTrainingImportEmail(payload) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Each write appends a complete revision in one rectangular Sheets write.
+const COURSE_DRAFT_SHEET = '課程草稿版本';
+const COURSE_DRAFT_HEADERS = ['課程ID', '版本', '課程設定', '題目'];
+const COURSE_QUESTION_LIMIT = 1000;
+
+function requireCourseAdmin_() {
+  const email = normalizeEmail_(getCurrentUserEmail());
+  const property = PropertiesService.getScriptProperties().getProperty('COURSE_ADMIN_EMAILS');
+  const admins = String(property || '').split(/[,;\s]+/).map(normalizeEmail_);
+  if (!email || !admins.includes(email)) throw new Error('您沒有課程管理權限。');
+  return email;
+}
+
+function readCourseDrafts_(sheet) {
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  const drafts = new Map();
+  if (count < 1) return drafts;
+  const rows = sheet.getRange(2, 1, count, COURSE_DRAFT_HEADERS.length).getValues();
+  rows.forEach(([id, revision, metadata, question]) => {
+    if (metadata) drafts.set(id, { metadata: JSON.parse(metadata), questions: [] });
+    const draft = drafts.get(id);
+    if (!draft || draft.metadata.revision !== revision) throw new Error('課程草稿版本紀錄不完整。');
+    if (question) draft.questions.push(JSON.parse(question));
+  });
+  return drafts;
+}
+
+function courseDraftSheet_() {
+  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(COURSE_DRAFT_SHEET);
+}
+
+function describeCourseDraft_(draft) {
+  return {
+    ...draft.metadata,
+    enabled: draft.questions.filter((row) => isEnabledQuestion_(row[1])).length
+  };
+}
+
+function listCourseDrafts() {
+  requireCourseAdmin_();
+  return Array.from(readCourseDrafts_(courseDraftSheet_()).values(), describeCourseDraft_);
+}
+
+function requireDraftRevision_(draft, revision) {
+  if (!draft || draft.metadata.revision !== revision) {
+    throw new Error('課程版本已變更，請重新載入。');
+  }
+}
+
+function normalizeCourseDraft_(payload) {
+  const title = String(payload.title || '').trim();
+  const description = String(payload.description || '').trim();
+  const videoUrl = String(payload.videoUrl || '').trim();
+  const video = videoUrl.match(/^https:\/\/(?:youtu\.be\/|(?:www\.|m\.)?youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|embed\/))([\w-]{11})(?=$|[?&#])/);
+  const { watchMinutes, questionCount, passingScore } = payload;
+  if (!title || title.length > 200 || description.length > 4000 || !video) {
+    throw new Error('請輸入有效的課名、說明與 YouTube 連結。');
+  }
+  if (!Number.isFinite(watchMinutes) || watchMinutes <= 0 || watchMinutes > 1440 ||
+      !Number.isInteger(questionCount) || questionCount < 1 || questionCount > COURSE_QUESTION_LIMIT ||
+      !Number.isInteger(passingScore) || passingScore < 0 || passingScore > 100) {
+    throw new Error('觀看分鐘、抽題數或及格分數超出範圍。');
+  }
+  return { title, description, videoUrl: 'https://youtu.be/' + video[1], videoId: video[1],
+    watchMinutes, questionCount, passingScore };
+}
+
+function updateCourseDraft_(payload, update) {
+  const actor = requireCourseAdmin_();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    let sheet = courseDraftSheet_();
+    const current = readCourseDrafts_(sheet).get(payload.courseId);
+    if (payload.courseId || payload.expectedRevision !== undefined) {
+      requireDraftRevision_(current, payload.expectedRevision);
+    }
+    const next = update(current);
+    const metadata = {
+      ...next.metadata,
+      courseId: current ? current.metadata.courseId : Utilities.getUuid(),
+      revision: current ? current.metadata.revision + 1 : 1,
+      updatedBy: actor,
+      updatedAt: new Date().toISOString()
+    };
+    const rows = [[metadata.courseId, metadata.revision, JSON.stringify(metadata), '']];
+    next.questions.forEach((row) => {
+      rows.push([metadata.courseId, metadata.revision, '', JSON.stringify(row)]);
+    });
+    if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
+    const lastRow = sheet.getLastRow();
+    if (!lastRow) rows.unshift(COURSE_DRAFT_HEADERS);
+    sheet.getRange(lastRow + 1, 1, rows.length, COURSE_DRAFT_HEADERS.length).setValues(rows);
+    if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
+    return describeCourseDraft_({ metadata, questions: next.questions });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveCourseDraft(payload) {
+  return updateCourseDraft_(payload, (current) => ({
+    metadata: normalizeCourseDraft_(payload),
+    questions: current ? current.questions : []
+  }));
+}
+
+function mergeCourseQuestions_(draft, payload) {
+  const headers = SHEET_HEADERS.題庫;
+  const summary = { added: 0, updated: 0, retained: draft.questions.length,
+    disabled: 0, enabled: 0, missing: 0, errors: [] };
+  const rows = typeof payload.csv === 'string' && payload.csv.length <= 2000000
+    ? Utilities.parseCsv(payload.csv.replace(/^\uFEFF/, '')) : payload.rows;
+  if (!Array.isArray(rows) || rows.length > COURSE_QUESTION_LIMIT + 1 ||
+      !Array.isArray(rows[0]) || rows[0].length !== headers.length ||
+      headers.some((header, index) => String(rows[0][index] || '').trim() !== header)) {
+    summary.errors.push({ row: 1, field: '表頭', message: '請使用既有 15 欄題庫表頭，最多 1000 題。' });
+    return { summary, questions: draft.questions };
+  }
+
+  const questions = new Map(draft.questions.map((row) => [row[0], row]));
+  const seen = new Set();
+  rows.slice(1).forEach((input, index) => {
+    const issue = (field, message) => summary.errors.push({ row: index + 2, field, message });
+    if (!Array.isArray(input) || input.length > headers.length) {
+      issue('欄數', '資料列超出題庫欄數。');
+      return;
+    }
+    const row = headers.map((_, column) => String(input[column] ?? '').trim());
+    if (row.every((cell) => !cell)) return;
+    const id = row[0];
+    if (!id || seen.has(id)) {
+      issue('題目ID', '題目 ID 必填且同檔不可重複。');
+      return;
+    }
+    seen.add(id);
+
+    const enabled = isEnabledQuestion_(row[1]);
+    if (!enabled && !['N', 'NO', 'FALSE', '0', '否'].includes(row[1].toUpperCase())) {
+      issue('是否啟用', '請填入是或否。');
+      return;
+    }
+    const type = normalizeQuestionType_(row[4]);
+    const optionCodes = ['A', 'B', 'C', 'D', 'E'].filter((_, option) => row[6 + option]);
+    const answers = row[11].toUpperCase().split(/[,、\s]+/).filter(Boolean);
+    if (enabled && (!type || !row[5] || optionCodes.length < 2 || !answers.length ||
+        answers.some((answer) => !optionCodes.includes(answer)) ||
+        (type !== '複選' && answers.length !== 1))) {
+      issue('題型／題目內容／正確答案', '啟用題須有合法題型、題目、至少兩個選項與有效答案。');
+      return;
+    }
+    if (JSON.stringify(row).length > 30000) {
+      issue('欄位長度', '題目內容超過儲存上限。');
+      return;
+    }
+    if (questions.has(id)) {
+      summary.updated += 1;
+      summary.retained -= 1;
+      if (!enabled && isEnabledQuestion_(questions.get(id)[1])) summary.disabled += 1;
+    } else {
+      summary.added += 1;
+    }
+    questions.set(id, row);
+  });
+
+  const merged = Array.from(questions.values());
+  if (merged.length > COURSE_QUESTION_LIMIT) {
+    summary.errors.push({ row: 1, field: '題數', message: '合併後題庫最多可有 1000 題。' });
+  }
+  summary.enabled = merged.filter((row) => isEnabledQuestion_(row[1])).length;
+  summary.missing = Math.max(0, draft.metadata.questionCount - summary.enabled);
+  return { summary, questions: merged };
+}
+
+function previewCourseQuestions(payload) {
+  requireCourseAdmin_();
+  const draft = readCourseDrafts_(courseDraftSheet_()).get(payload.courseId);
+  requireDraftRevision_(draft, payload.expectedRevision);
+  return mergeCourseQuestions_(draft, payload).summary;
+}
+
+function applyCourseQuestions(payload) {
+  return updateCourseDraft_(payload, (draft) => {
+    requireDraftRevision_(draft, payload.expectedRevision);
+    const { summary, questions } = mergeCourseQuestions_(draft, payload);
+    if (summary.errors.length) throw new Error('題庫有錯誤，請先修正預覽所列項目。');
+    return { metadata: draft.metadata, questions };
+  });
 }

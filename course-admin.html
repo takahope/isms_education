@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <title>課程管理</title>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; color: #182b36; background: #f1f5f7; font: 16px/1.5 system-ui, sans-serif; }
+    main { max-width: 780px; margin: 2rem auto; padding: 0 1rem 2rem; }
+    section { background: white; border: 1px solid #cfdbdf; border-radius: 12px; padding: 1.25rem; margin: 1rem 0; }
+    label { display: block; margin: .75rem 0; }
+    input, textarea, select, button { font: inherit; }
+    input, textarea, select { display: block; width: 100%; padding: .5rem; border: 1px solid #728791; border-radius: 6px; }
+    button { background: #155a64; color: white; border: 0; border-radius: 6px; padding: .55rem .9rem; margin: .25rem .25rem .25rem 0; }
+    button:disabled { opacity: .55; }
+    .numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; }
+    #message { min-height: 1.5em; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>課程管理</h1>
+  <p id="message" role="status" aria-live="polite"></p>
+  <section aria-label="課程草稿">
+    <label>選擇草稿 <select id="draft"></select></label>
+    <form id="course">
+      <label>課程名稱 <input name="title" maxlength="200" required></label>
+      <label>課程說明 <textarea name="description" maxlength="4000" rows="3"></textarea></label>
+      <label>YouTube 連結 <input name="videoUrl" type="url" required></label>
+      <div class="numbers">
+        <label>應觀看分鐘數 <input name="watchMinutes" type="number" min="0.01" max="1440" step="any" value="60" required></label>
+        <label>抽題數 <input name="questionCount" type="number" min="1" max="1000" value="10" required></label>
+        <label>及格分數 <input name="passingScore" type="number" min="0" max="100" value="70" required></label>
+      </div>
+      <button type="submit">儲存草稿</button>
+      <a id="video-preview" target="_blank" rel="noopener" hidden>預覽影片</a>
+    </form>
+  </section>
+  <section aria-labelledby="bank-heading">
+    <h2 id="bank-heading">課後評量題庫</h2>
+    <label>選擇 XLSX 或 CSV 檔 <input id="file" type="file" accept=".xlsx,.csv"></label>
+    <label id="worksheet-label" hidden>選擇工作表 <select id="worksheet"></select></label>
+    <button id="preview" type="button" disabled>預覽合併</button>
+    <button id="apply" type="button" disabled>套用題庫</button>
+    <p id="summary" aria-live="polite"></p>
+    <ul id="errors"></ul>
+  </section>
+</main>
+<script>
+  const form = document.getElementById('course');
+  const draftPicker = document.getElementById('draft');
+  const fileInput = document.getElementById('file');
+  const worksheet = document.getElementById('worksheet');
+  const preview = document.getElementById('preview');
+  const apply = document.getElementById('apply');
+  const videoPreview = document.getElementById('video-preview');
+  const message = document.getElementById('message');
+  const summary = document.getElementById('summary');
+  const errors = document.getElementById('errors');
+  let drafts = [];
+  let active = null;
+  let importPayload = null;
+  let workbook = null;
+  let busy = false;
+
+  function rpc(name, payload) {
+    return new Promise((resolve, reject) => {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[name](payload);
+    });
+  }
+
+  function updateControls() {
+    draftPicker.disabled = busy;
+    form.querySelector('button').disabled = busy;
+    fileInput.disabled = busy || !active;
+    worksheet.disabled = busy;
+    preview.disabled = busy || !active || !fileInput.files.length;
+    apply.disabled = busy || !importPayload;
+  }
+
+  async function run(action) {
+    if (busy) return;
+    busy = true;
+    message.textContent = '處理中…';
+    updateControls();
+    try {
+      message.textContent = await action() || '';
+    } catch (error) {
+      message.textContent = error.message || '操作失敗，請重試。';
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  function clearPreview() {
+    importPayload = null;
+    summary.textContent = '';
+    errors.replaceChildren();
+    updateControls();
+  }
+
+  function resetFile() {
+    fileInput.value = '';
+    workbook = null;
+    worksheet.replaceChildren();
+    document.getElementById('worksheet-label').hidden = true;
+    clearPreview();
+  }
+
+  function chooseDraft() {
+    active = drafts.find((draft) => draft.courseId === draftPicker.value) || null;
+    form.reset();
+    if (active) {
+      Array.from(form.elements).forEach((field) => {
+        if (field.name && Object.hasOwn(active, field.name)) field.value = active[field.name];
+      });
+    }
+    videoPreview.hidden = !active;
+    if (active) videoPreview.href = active.videoUrl;
+    resetFile();
+    if (active) summary.textContent = `目前有 ${active.enabled} 題啟用。`;
+  }
+
+  async function reload(courseId) {
+    drafts = await rpc('listCourseDrafts', null);
+    draftPicker.replaceChildren(new Option('新增草稿', ''));
+    drafts.forEach((draft) => draftPicker.add(new Option(draft.title, draft.courseId)));
+    draftPicker.value = courseId || '';
+    chooseDraft();
+  }
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    run(async () => {
+      const fields = Object.fromEntries(new FormData(form));
+      ['watchMinutes', 'questionCount', 'passingScore'].forEach((key) => { fields[key] = Number(fields[key]); });
+      if (active) Object.assign(fields, { courseId: active.courseId, expectedRevision: active.revision });
+      const saved = await rpc('saveCourseDraft', fields);
+      await reload(saved.courseId);
+      return '草稿已儲存。';
+    });
+  });
+
+  draftPicker.addEventListener('change', chooseDraft);
+  fileInput.addEventListener('change', () => {
+    workbook = null;
+    worksheet.replaceChildren();
+    document.getElementById('worksheet-label').hidden = true;
+    clearPreview();
+  });
+  worksheet.addEventListener('change', clearPreview);
+  preview.addEventListener('click', () => run(async () => {
+    clearPreview();
+    const file = fileInput.files[0];
+    if (file.size > 2_000_000) throw new Error('題庫檔案最多 2 MB。');
+    const payload = { courseId: active.courseId, expectedRevision: active.revision };
+    if (/\.csv$/i.test(file.name)) {
+      payload.csv = await file.text();
+    } else if (/\.xlsx$/i.test(file.name)) {
+      if (!window.XLSX) throw new Error('Excel 讀取元件載入失敗，請重試。');
+      if (!workbook) {
+        workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+        workbook.SheetNames.forEach((name) => worksheet.add(new Option(name, name)));
+        document.getElementById('worksheet-label').hidden = workbook.SheetNames.length < 2;
+        if (workbook.SheetNames.length > 1) return '請選擇工作表，再點選預覽合併。';
+      }
+      payload.rows = XLSX.utils.sheet_to_json(workbook.Sheets[worksheet.value],
+        { header: 1, raw: false, defval: '', blankrows: true });
+    } else {
+      throw new Error('請選擇 XLSX 或 CSV 檔案。');
+    }
+    const result = await rpc('previewCourseQuestions', payload);
+    summary.textContent = `新增 ${result.added} 題、更新 ${result.updated} 題（其中停用 ${result.disabled} 題）、保留 ${result.retained} 題。合併後啟用 ${result.enabled} 題，距抽題設定還缺 ${result.missing} 題。`;
+    result.errors.forEach((error) => {
+      const item = document.createElement('li');
+      item.textContent = `第 ${error.row} 列，${error.field}：${error.message}`;
+      errors.appendChild(item);
+    });
+    if (!result.errors.length) importPayload = payload;
+  }));
+
+  apply.addEventListener('click', () => run(async () => {
+    const saved = await rpc('applyCourseQuestions', importPayload);
+    await reload(saved.courseId);
+    return '題庫已合併。';
+  }));
+  run(() => reload());
+</script>
+</body>
+</html>
