@@ -15,6 +15,7 @@ function loadCourses(progress, records, email = learner) {
   const spreadsheet = {
     getSheetByName(name) {
       const rows = tables[name];
+      if (!rows) return null;
       return { getLastRow: () => rows.length, getRange: (start, column, count) => ({
         getDisplayValues: () => rows.slice(start - 1, start - 1 + count)
       }) };

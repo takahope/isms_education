@@ -1918,7 +1918,7 @@
           <div class="training-status-banner hidden" id="training-status-banner" aria-live="polite"></div>
           <div class="station-overview-summary hidden" id="station-overview-summary"></div>
         </div>
-        <p class="result-desc">請確認您的帳號、職務無誤後再開始本次訓練，包含一段核心觀念影片，以及課後評量測驗。</p>
+        <p class="result-desc">請確認您的帳號及職務，接著選擇要觀看或評量的課程。</p>
         <button id="start-training-btn" type="button" onclick="openLearnerCourses()" class="btn btn-primary">進入課程清單</button>
       </div>
 
@@ -1933,8 +1933,8 @@
       <!-- Step 2: Video -->
       <div id="step-video" class="hidden">
         <button type="button" class="btn btn-secondary" onclick="openLearnerCourses()">返回課程清單</button>
-        <h2 style="font-size: 1.25rem; font-weight: 600; margin-bottom: 8px;">請完整觀看以下影片</h2>
-        <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-bottom: 16px;">您可自行調整影片時間軸與觀看段落，觀看時間達一定時間後進行課後評量，評量通過後可取得每年三小時之時數。</p>
+        <h2 style="font-size: 1.25rem; font-weight: 600; margin-bottom: 8px;" id="video-course-title">課程影片</h2>
+        <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-bottom: 16px;" id="video-course-requirement"></p>
         
         <div class="video-wrapper">
           <div id="ytplayer"></div>
@@ -1976,14 +1976,14 @@
 
       <!-- Step 3: Quiz -->
       <div id="step-quiz" class="hidden">
-        <h2 style="font-size: 1.5rem; font-weight: 600; margin-bottom: 8px; border-bottom: 1px solid var(--color-border); padding-bottom: 8px;">課後測驗</h2>
+        <button type="button" class="btn btn-secondary" onclick="openLearnerCourses()">返回課程清單</button>
+        <h2 style="font-size: 1.5rem; font-weight: 600; margin-bottom: 8px; border-bottom: 1px solid var(--color-border); padding-bottom: 8px;" id="quiz-course-title">課後測驗</h2>
         <div class="quiz-toolbar">
-          <p style="color: var(--color-text-muted);">題目將從題庫隨機抽出 10 題，每題 10 分，達到 70 分以上方為及格。</p>
+          <p style="color: var(--color-text-muted);">題目由題庫隨機抽出，每題等權計分。</p>
           <button type="button" id="open-replay-btn" class="btn btn-secondary" style="max-width: 220px;">回放影片</button>
         </div>
         <div class="quiz-meta">
           <span class="quiz-chip">題數：<span id="quiz-question-count">10</span> 題</span>
-          <span class="quiz-chip">每題：10 分</span>
           <span class="quiz-chip">及格：<span id="quiz-passing-score">70</span> 分</span>
         </div>
 
@@ -2214,6 +2214,7 @@
     const NATURAL_PLAYBACK_DELTA_SEC = 2.5;
     const VIDEO_END_RESUME_GUARD_SEC = 3;
     const CLOUD_SYNC_UNIQUE_WATCH_THRESHOLD_SEC = 30 * 60;
+    const COURSE_SYNC_UNIQUE_WATCH_THRESHOLD_SEC = 60;
     const FOCUS_LOSS_GRACE_MS = 80;
     const FOCUS_ALERT_COOLDOWN_MS = 1000;
     const USER_PROFILE_LOAD_TIMEOUT_MS = 12000;
@@ -2228,7 +2229,12 @@
     let lastSyncedAt = '';
     let unsyncedUniqueWatchSeconds = 0;
     let isProgressDirty = false;
-    let isProgressSyncInFlight = false;
+    let progressSyncInFlight = null;
+    let activeCourse = null;
+    let otherSourceWatchedSeconds = 0;
+    let currentSourceWatchedSecondsFloor = 0;
+    let isCourseNavigationInFlight = false;
+    let viewingCompletedCourse = false;
     let previousTrackedPosition = null;
     let isInReviewedSegment = false;
     let checkProgressInterval;
@@ -2488,7 +2494,7 @@
         startTrainingBtn.disabled = false;
         startTrainingBtn.textContent = '進入課程清單';
         if (welcomeDescEl) {
-          welcomeDescEl.textContent = '請確認您的帳號、職務無誤後再開始本次訓練，包含一段核心觀念影片，以及課後評量測驗。';
+          welcomeDescEl.textContent = '請確認您的帳號及職務，接著選擇要觀看或評量的課程。';
         }
       }
 
@@ -4782,12 +4788,27 @@
       document.getElementById(sectionId).classList.remove('hidden');
     }
 
+    function isPublishedCourseActive() {
+      return Boolean(activeCourse && !activeCourse.legacy);
+    }
+
+    function getActiveVideoId() {
+      return activeCourse?.videoId || VIDEO_ID;
+    }
+
+    function getRequiredWatchSeconds() {
+      return activeCourse?.requiredWatchSeconds ?? REQUIRED_WATCH_TIME_SEC;
+    }
+
     function getProgressStorageKey() {
+      if (isPublishedCourseActive()) {
+        return `gas_training_${currentUserEmail.toLowerCase()}_${activeCourse.courseId}_${getActiveVideoId()}`;
+      }
       return `gas_training_${currentUserEmail}_${VIDEO_ID}`;
     }
 
     function getWatchedSeconds() {
-      return watchedSecondMarks.size;
+      return Math.max(watchedSecondMarks.size, currentSourceWatchedSecondsFloor) + otherSourceWatchedSeconds;
     }
 
     function updateVideoDuration(durationSec) {
@@ -4827,10 +4848,13 @@
     }
 
     function saveStoredProgress() {
+      if (viewingCompletedCourse) return;
       localStorage.setItem(getProgressStorageKey(), JSON.stringify(getProgressPayload()));
     }
 
     function resetProgressState() {
+      otherSourceWatchedSeconds = 0;
+      currentSourceWatchedSecondsFloor = 0;
       watchedSecondMarks = new Set();
       lastPlaybackPosition = 0;
       progressUpdatedAt = '';
@@ -4880,7 +4904,7 @@
         lastSyncedAt: normalizeTimestampValue(progress.updatedAt),
         watchedSecondsCount: Number(progress.watchedSecondsCount) || 0,
         unsyncedUniqueWatchSeconds: 0,
-        hasTriggeredThresholdSync: (Number(progress.watchedSecondsCount) || 0) >= REQUIRED_WATCH_TIME_SEC
+        hasTriggeredThresholdSync: (Number(progress.watchedSecondsCount) || 0) + otherSourceWatchedSeconds >= getRequiredWatchSeconds()
       };
     }
 
@@ -4892,7 +4916,7 @@
       unsyncedUniqueWatchSeconds = Math.max(0, Number(progress && progress.unsyncedUniqueWatchSeconds) || 0);
       isProgressDirty = Boolean(options.markDirty);
       hasTriggeredThresholdSync = Boolean(progress && progress.hasTriggeredThresholdSync)
-        || watchedSecondMarks.size >= REQUIRED_WATCH_TIME_SEC;
+        || getWatchedSeconds() >= getRequiredWatchSeconds();
       previousTrackedPosition = null;
       setReviewedSegmentHint(false);
       saveStoredProgress();
@@ -4925,13 +4949,15 @@
     }
 
     function maybeTriggerAutoProgressSync() {
-      if (unsyncedUniqueWatchSeconds < CLOUD_SYNC_UNIQUE_WATCH_THRESHOLD_SEC) return;
+      const syncThreshold = isPublishedCourseActive()
+        ? COURSE_SYNC_UNIQUE_WATCH_THRESHOLD_SEC : CLOUD_SYNC_UNIQUE_WATCH_THRESHOLD_SEC;
+      if (unsyncedUniqueWatchSeconds < syncThreshold) return;
       scheduleProgressSync('unique_watch_threshold', { force: true, silent: true });
     }
 
     function maybeTriggerThresholdCompletionSync() {
       if (hasTriggeredThresholdSync) return;
-      if (getWatchedSeconds() < REQUIRED_WATCH_TIME_SEC) return;
+      if (getWatchedSeconds() < getRequiredWatchSeconds()) return;
       hasTriggeredThresholdSync = true;
       saveStoredProgress();
       scheduleProgressSync('watch_requirement_reached', { force: true, silent: true });
@@ -4999,21 +5025,39 @@
     }
 
     function buildCloudProgressPayload() {
-      return {
-        userEmail: currentUserEmail,
-        videoTitle: VIDEO_TITLE,
-        videoId: VIDEO_ID,
+      const progress = {
+        videoId: getActiveVideoId(),
         watchedRanges: compressWatchedMarksToRanges(),
-        watchedSecondsCount: getWatchedSeconds(),
         lastPlaybackPosition,
-        updatedAt: progressUpdatedAt || getNowIsoString(),
-        sourceVersion: String(PROGRESS_SCHEMA_VERSION)
+        updatedAt: progressUpdatedAt || getNowIsoString()
       };
+      if (isPublishedCourseActive()) {
+        return { ...progress, courseId: activeCourse.courseId, revision: activeCourse.revision };
+      }
+      return { ...progress, userEmail: currentUserEmail, videoTitle: VIDEO_TITLE,
+        watchedSecondsCount: getWatchedSeconds(), sourceVersion: String(PROGRESS_SCHEMA_VERSION) };
     }
 
     async function loadLatestProgressState() {
+      if (viewingCompletedCourse) return 'replay';
       const localProgress = loadStoredProgress();
       let cloudProgress = null;
+      if (isPublishedCourseActive()) {
+        currentSourceWatchedSecondsFloor = activeCourse.progress?.watchedSecondsCount || 0;
+        otherSourceWatchedSeconds = activeCourse.watchedSeconds - currentSourceWatchedSecondsFloor;
+        cloudProgress = normalizeCloudProgress(activeCourse.progress);
+        const latest = compareProgressTimestamps(localProgress?.updatedAt, cloudProgress?.updatedAt) > 0
+          ? localProgress : cloudProgress;
+        const cloudMarks = new Set(cloudProgress?.watchedSecondMarks || []);
+        const newMarks = (localProgress?.watchedSecondMarks || []).filter((second) => !cloudMarks.has(second));
+        const markDirty = newMarks.length > 0 || latest === localProgress && Boolean(localProgress);
+        applyProgressState({
+          ...(latest || createEmptyProgressState()),
+          watchedSecondMarks: [...cloudMarks, ...newMarks],
+          unsyncedUniqueWatchSeconds: newMarks.length
+        }, { markDirty });
+        return latest && latest === cloudProgress ? 'cloud' : localProgress ? 'local' : 'initialized';
+      }
 
       try {
         const response = await callServer('getTrainingProgress', {
@@ -5080,7 +5124,7 @@
     }
 
     function flushProgressTracking(currentTime) {
-      if (typeof currentTime !== 'number' || Number.isNaN(currentTime)) return;
+      if (viewingCompletedCourse || typeof currentTime !== 'number' || Number.isNaN(currentTime)) return;
       const previousPlaybackPosition = lastPlaybackPosition;
 
       if (previousTrackedPosition === null) {
@@ -5129,17 +5173,45 @@
       }
     }
 
-    let viewingCompletedCourse = false;
+    function removeCoursePlayer(instance, id, parent) {
+      if (!instance || typeof instance.destroy !== 'function') return;
+      instance.destroy();
+      if (!document.getElementById(id) && parent) {
+        const placeholder = document.createElement('div');
+        placeholder.id = id;
+        parent.appendChild(placeholder);
+      }
+    }
 
     async function openLearnerCourses() {
+      if (isCourseNavigationInFlight) return;
+      isCourseNavigationInFlight = true;
       const button = document.getElementById('start-training-btn');
       button.disabled = true;
-      if (player && typeof player.pauseVideo === 'function') player.pauseVideo();
       try {
+        if (player?.getCurrentTime && previousTrackedPosition !== null) flushProgressTracking(player.getCurrentTime());
+        if (player?.pauseVideo) player.pauseVideo();
+        clearInterval(checkProgressInterval);
+        clearTimeout(idleTimeout);
+        closeReplayWindow();
+        if (activeCourse && !viewingCompletedCourse) {
+          await scheduleProgressSync('back_to_courses', { silent: true, waitForCurrent: true });
+        }
         const courses = await callServer('getLearnerCourses', {});
         if (!courses || !courses.success) {
           throw new Error(courses?.message || '無法載入個人課程。');
         }
+        const mainPlayer = player;
+        const quizPlayer = replayPlayer;
+        player = null;
+        replayPlayer = null;
+        removeCoursePlayer(mainPlayer, 'ytplayer', document.querySelector('.video-wrapper'));
+        const replayIframe = document.getElementById('quiz-replay-player');
+        removeCoursePlayer(quizPlayer, 'quiz-replay-player', replayIframe?.parentElement);
+        activeCourse = null;
+        currentAttemptId = '';
+        currentQuizQuestions = [];
+        isQuizLoading = false;
         renderLearnerCourses('available-courses', courses.available);
         renderLearnerCourses('completed-courses', courses.completed);
         showSection('step-courses');
@@ -5147,7 +5219,41 @@
         Swal.fire('課程載入失敗', error.message, 'error');
       } finally {
         button.disabled = false;
+        isCourseNavigationInFlight = false;
       }
+    }
+
+    async function chooseLearnerCourse(course) {
+      if (isCourseNavigationInFlight) return;
+      isCourseNavigationInFlight = true;
+      try {
+        setLoadingMessage('正在載入課程，請稍候...');
+        showSection('step-loading');
+        const detail = course.legacy ? course : await callServer('getLearnerCourseDetail', { courseId: course.courseId });
+        if (!detail || detail.success === false) throw new Error(detail?.message || '無法載入課程。');
+        activeCourse = detail;
+        viewingCompletedCourse = detail.status === 'completed';
+        resetProgressState();
+        currentPassingScore = detail.passingScore ?? PASSING_SCORE;
+        if (detail.status === 'assessment_pending') {
+          await proceedToQuiz({ syncProgress: false });
+        } else {
+          await startTraining();
+        }
+      } catch (error) {
+        showSection('step-courses');
+        Swal.fire('課程載入失敗', error.message, 'error');
+      } finally {
+        isCourseNavigationInFlight = false;
+      }
+    }
+
+    function formatAttemptDate(raw) {
+      if (!/^\d{4}-\d{2}-\d{2}T/.test(raw)) return raw;
+      const date = new Date(raw);
+      return Number.isNaN(date.getTime()) ? raw : date.toLocaleString('zh-TW', {
+        dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Taipei'
+      });
     }
 
     function renderLearnerCourses(containerId, courses) {
@@ -5162,13 +5268,19 @@
         const title = document.createElement('h4');
         title.textContent = course.title;
         article.appendChild(title);
+        if (!course.legacy) {
+          const details = document.createElement('p');
+          details.textContent = (course.required ? '必修' : '選修') + (course.description ? ' · ' + course.description : '');
+          article.appendChild(details);
+        }
 
         const completed = course.status === 'completed';
         const assessmentPending = course.status === 'assessment_pending';
         const status = document.createElement('p');
-        status.textContent = completed ? `完成日期：${course.completedAt}`
-          : assessmentPending ? '待通過評量'
-          : `已觀看 ${formatTime(course.watchedSeconds)}／${formatTime(course.requiredWatchSeconds)}`;
+        const watched = `已觀看 ${formatTime(course.watchedSeconds)}／${formatTime(Math.ceil(course.requiredWatchSeconds))}`;
+        status.textContent = completed
+          ? (course.completedAt ? `完成日期：${formatAttemptDate(course.completedAt)}` : '已完成')
+          : (assessmentPending ? `待通過評量 · ${watched}` : watched);
         article.appendChild(status);
 
         if (completed) {
@@ -5177,7 +5289,7 @@
           course.attempts.forEach((attempt) => {
             const item = document.createElement('li');
             const score = attempt.score === null ? '無分數' : `${attempt.score} 分`;
-            item.textContent = `${attempt.date} · ${score} · ${attempt.passed ? '通過' : '未通過'}`;
+            item.textContent = `${formatAttemptDate(attempt.date) || '日期未記錄'} · ${score} · ${attempt.passed ? '通過' : '未通過'}`;
             history.appendChild(item);
           });
           article.appendChild(history);
@@ -5186,22 +5298,15 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-primary';
-        button.textContent = completed ? '重播影片' : assessmentPending ? '進行評量' : '觀看影片';
-        button.addEventListener('click', () => {
-          viewingCompletedCourse = completed;
-          if (assessmentPending) {
-            proceedToQuiz({ syncProgress: false });
-          } else {
-            startTraining();
-          }
-        });
+        button.textContent = completed ? '重播影片'
+          : assessmentPending ? '進行評量' : (course.watchedSeconds > 0 ? '繼續觀看' : '觀看影片');
+        button.addEventListener('click', () => chooseLearnerCourse(course));
         article.appendChild(button);
         container.appendChild(article);
       });
     }
 
     async function startTraining() {
-      resetProgressState();
       setLoadingMessage(VIDEO_LOADING_MESSAGE);
       showSection('step-loading');
 
@@ -5218,7 +5323,13 @@
       }
 
       showSection('step-video');
-      updateVideoDuration(videoDurationSec);
+      document.getElementById('video-course-title').textContent = activeCourse?.title || VIDEO_TITLE;
+      document.getElementById('video-course-requirement').textContent = viewingCompletedCourse
+        ? '重播影片可複習課程內容。'
+        : `累積觀看達 ${formatTime(Math.ceil(getRequiredWatchSeconds()))} 後即可進行課後評量。`;
+      document.getElementById('progress-container').classList.toggle('hidden', viewingCompletedCourse);
+      videoDurationSec = isPublishedCourseActive() ? 0 : VIDEO_DURATION_FALLBACK_SEC;
+      document.getElementById('time-target').textContent = videoDurationSec ? formatTime(videoDurationSec) : '—';
       updateProgressUI(getWatchedSeconds());
       updateReviewedSegmentState(lastPlaybackPosition);
       initYouTubePlayer();
@@ -5231,13 +5342,14 @@
       }
 
       player = new YT.Player('ytplayer', {
-        videoId: VIDEO_ID,
+        videoId: getActiveVideoId(),
         playerVars: { controls: 1, disablekb: 1, rel: 0, modestbranding: 1 },
         events: { onReady: onPlayerReady, onStateChange: onPlayerStateChange }
       });
     }
 
     function onPlayerReady(event) {
+      if (event.target !== player) return;
       if (lastPlaybackPosition > 0) {
         event.target.seekTo(lastPlaybackPosition);
       }
@@ -5247,13 +5359,15 @@
       updateProgressUI(getWatchedSeconds());
       updateReviewedSegmentState(lastPlaybackPosition);
       const playbackStartPosition = Math.max(0, Number(lastPlaybackPosition) || 0);
-      const shouldAutoPlay = playbackStartPosition < Math.max(videoDurationSec - VIDEO_END_RESUME_GUARD_SEC, 0);
+      const shouldAutoPlay = !videoDurationSec
+        || playbackStartPosition < Math.max(videoDurationSec - VIDEO_END_RESUME_GUARD_SEC, 0);
       if (shouldAutoPlay) {
         event.target.playVideo();
       }
     }
 
     function onPlayerStateChange(event) {
+      if (event.target !== player) return;
       if (event.data === YT.PlayerState.PLAYING) {
         previousTrackedPosition = player && typeof player.getCurrentTime === 'function'
           ? player.getCurrentTime()
@@ -5271,9 +5385,9 @@
         clearTimeout(idleTimeout);
       }
 
-      if (event.data === YT.PlayerState.ENDED) {
+      if (event.data === YT.PlayerState.ENDED && !viewingCompletedCourse) {
         scheduleProgressSync('ended', { force: true, silent: true });
-        if (getWatchedSeconds() < REQUIRED_WATCH_TIME_SEC) {
+        if (getWatchedSeconds() < getRequiredWatchSeconds()) {
           Swal.fire('提醒', '您的總觀看進度尚未達標。請確認是否有遺漏片段。', 'warning');
         }
       }
@@ -5295,41 +5409,54 @@
     }
 
     async function scheduleProgressSync(reason, options = {}) {
-      if (!currentUserEmail) return;
-      if (!options.force && !isProgressDirty) return;
-      if (typeof google === 'undefined' || !google.script) return;
-      if (isProgressSyncInFlight) return;
+      if (!currentUserEmail || viewingCompletedCourse) return true;
+      if (typeof google === 'undefined' || !google.script) return true;
+      if (progressSyncInFlight) {
+        if (!options.waitForCurrent) return false;
+        const synced = await progressSyncInFlight;
+        if (synced && !isProgressDirty) return true;
+        if (progressSyncInFlight) return scheduleProgressSync(reason, options);
+      }
+      if (!options.force && !isProgressDirty) return true;
 
       const payload = buildCloudProgressPayload();
-      isProgressSyncInFlight = true;
-      try {
-        const response = await callServer('syncTrainingProgress', payload);
-        if (response && response.success) {
-          if (response.skipped && response.progress) {
-            applyProgressState(normalizeCloudProgress(response.progress), { markDirty: false });
-            return;
+      const sentTimestamp = progressUpdatedAt;
+      const sentSecondCount = watchedSecondMarks.size;
+      progressSyncInFlight = (async () => {
+        try {
+          const rpc = isPublishedCourseActive() ? 'syncLearnerCourseProgress' : 'syncTrainingProgress';
+          const response = await callServer(rpc, payload);
+          if (!response?.success) throw new Error(response?.message || '無法同步觀看進度。');
+          const returned = response.progress;
+          const latestTimestamp = normalizeTimestampValue(returned?.updatedAt) || payload.updatedAt;
+          if (isPublishedCourseActive() && returned) {
+            currentSourceWatchedSecondsFloor = returned.watchedSecondsCount;
+            otherSourceWatchedSeconds = response.watchedSeconds - currentSourceWatchedSecondsFloor;
+            expandRangesToWatchedMarks(returned.watchedRanges).forEach((second) => watchedSecondMarks.add(second));
           }
-          const latestTimestamp = response.progress && response.progress.updatedAt
-            ? normalizeTimestampValue(response.progress.updatedAt)
-            : payload.updatedAt;
-          lastSyncedAt = latestTimestamp;
-          if (!response.skipped) {
+          if (sentTimestamp === progressUpdatedAt) {
+            if (response.skipped && returned) {
+              applyProgressState(normalizeCloudProgress(returned), { markDirty: false });
+              return true;
+            }
             progressUpdatedAt = latestTimestamp;
             unsyncedUniqueWatchSeconds = 0;
             isProgressDirty = false;
+          } else {
+            unsyncedUniqueWatchSeconds = Math.max(0, watchedSecondMarks.size - sentSecondCount);
           }
+          lastSyncedAt = latestTimestamp;
           saveStoredProgress();
-          return;
+          return true;
+        } catch (error) {
+          if (!options.silent) Swal.fire('觀看進度同步失敗', error.message, 'error');
+          return false;
         }
-        if (!options.silent) {
-          console.error(`觀看進度同步失敗: ${reason}`, response && response.message);
-        }
-      } catch (error) {
-        if (!options.silent) {
-          console.error(`觀看進度同步失敗: ${reason}`, error);
-        }
+      })();
+      try {
+        return await progressSyncInFlight;
       } finally {
-        isProgressSyncInFlight = false;
+        progressSyncInFlight = null;
       }
     }
 
@@ -5339,16 +5466,19 @@
       const btnQuiz = document.getElementById('btn-goto-quiz');
       const easterEggBtn = document.getElementById('easter-egg-btn');
       const currentEl = document.getElementById('time-current');
-      const progressMaxSec = Math.max(videoDurationSec, REQUIRED_WATCH_TIME_SEC, 1);
+      const requirement = getRequiredWatchSeconds();
+      const progressMaxSec = isPublishedCourseActive()
+        ? Math.max(requirement, 1) : Math.max(videoDurationSec, requirement, 1);
 
       let percentage = (currentTime / progressMaxSec) * 100;
       if (percentage > 100) percentage = 100;
 
       fillEl.style.width = `${percentage}%`;
       currentEl.textContent = formatTime(currentTime);
-      const canShowEasterEgg = Boolean(currentUserProfile && currentUserProfile.canSeeEasterEgg);
+      const canShowEasterEgg = !isPublishedCourseActive() && !viewingCompletedCourse
+        && Boolean(currentUserProfile && currentUserProfile.canSeeEasterEgg);
 
-      if (currentTime >= REQUIRED_WATCH_TIME_SEC) {
+      if (currentTime >= requirement) {
         fillEl.classList.add('success');
         textEl.classList.add('success');
         btnQuiz.classList.toggle('hidden', viewingCompletedCourse);
@@ -5366,13 +5496,21 @@
       }
     }
 
-    function proceedToQuiz({ syncProgress = true } = {}) {
-      if (viewingCompletedCourse) return;
-      if (player && typeof player.pauseVideo === 'function') player.pauseVideo();
+    async function proceedToQuiz({ syncProgress = true } = {}) {
+      if (viewingCompletedCourse || isQuizLoading) return;
+      if (player?.getCurrentTime && previousTrackedPosition !== null) flushProgressTracking(player.getCurrentTime());
+      if (player?.pauseVideo) player.pauseVideo();
       clearInterval(checkProgressInterval);
       previousTrackedPosition = null;
       clearTimeout(idleTimeout);
-      if (syncProgress) scheduleProgressSync('proceed_to_quiz', { force: true, silent: true });
+      if (syncProgress) {
+        const button = document.getElementById('btn-goto-quiz');
+        button.disabled = true;
+        const synced = await scheduleProgressSync('proceed_to_quiz', { force: true, waitForCurrent: true });
+        button.disabled = false;
+        if (!synced && isPublishedCourseActive()) return;
+      }
+      if (!activeCourse || isCourseNavigationInFlight && syncProgress) return;
       showSection('step-quiz');
       closeReplayWindow();
       loadQuizQuestions();
@@ -5505,21 +5643,22 @@
       renderQuizLoadingState('題目載入中，請稍候...');
       document.getElementById('submitBtn').disabled = true;
 
+      const course = activeCourse;
+      document.getElementById('quiz-course-title').textContent = course?.title || '課後測驗';
       if (typeof google !== 'undefined' && google.script) {
-        google.script.run
-          .withSuccessHandler(handleQuizQuestionsLoaded)
-          .withFailureHandler(() => {
-            isQuizLoading = false;
-            renderQuizLoadingState('題目載入失敗，請稍後再試。');
-            document.getElementById('submitBtn').disabled = false;
-            Swal.fire('錯誤', '無法載入題庫，請聯繫系統管理員。', 'error');
-          })
-          .getQuizQuestions();
+        const request = isPublishedCourseActive()
+          ? callServer('startLearnerCourseAssessment', { courseId: course.courseId, revision: course.revision })
+          : callServer('getQuizQuestions');
+        request.then((response) => {
+          if (activeCourse === course) handleQuizQuestionsLoaded(response);
+        }).catch(() => {
+          if (activeCourse === course) handleQuizQuestionsLoaded({ success: false, message: '題目載入失敗，請稍後再試。' });
+        });
         return;
       }
 
       setTimeout(() => {
-        handleQuizQuestionsLoaded(buildLocalQuizPayload());
+        if (activeCourse === course) handleQuizQuestionsLoaded(buildLocalQuizPayload());
       }, 200);
     }
 
@@ -5528,14 +5667,13 @@
 
       if (!response || response.success === false) {
         renderQuizLoadingState(response && response.message ? response.message : '題目載入失敗，請稍後再試。');
-        document.getElementById('submitBtn').disabled = false;
         Swal.fire('錯誤', response && response.message ? response.message : '無法載入題庫。', 'error');
         return;
       }
 
       currentAttemptId = response.attemptId || '';
       currentQuizQuestions = Array.isArray(response.questions) ? response.questions : [];
-      currentPassingScore = Number(response.passingScore) || PASSING_SCORE;
+      currentPassingScore = response.passingScore ?? PASSING_SCORE;
 
       document.getElementById('quiz-question-count').textContent = response.questionCount || currentQuizQuestions.length || QUIZ_QUESTION_COUNT;
       document.getElementById('quiz-passing-score').textContent = currentPassingScore;
@@ -5562,7 +5700,7 @@
         const helperText = question.type === '複選' ? '複選題，可複選' : question.type === '是非' ? '是非題，單選' : '單選題，單選';
         const optionsHtml = question.options.map((option) => `
           <label class="option-label">
-            <input type="${inputType}" name="question_${escapeHtml(question.questionId)}" value="${escapeHtml(option.code)}" data-question-id="${escapeHtml(question.questionId)}">
+            <input type="${inputType}" name="quiz_answer_${index}" value="${escapeHtml(option.code)}">
             <span class="option-code">${escapeHtml(option.code)}</span>
             <span>${escapeHtml(option.text)}</span>
           </label>
@@ -5571,7 +5709,7 @@
         return `
           <div class="quiz-card">
             <div class="quiz-topic">${escapeHtml(question.topic || '未分類')} ・ ${helperText}</div>
-            <div class="quiz-question">${index + 1}. ${escapeHtml(question.prompt)} <span style="color: var(--color-text-muted); font-size: 0.95rem;">(${POINTS_PER_QUESTION}分)</span></div>
+            <div class="quiz-question">${index + 1}. ${escapeHtml(question.prompt)}</div>
             ${optionsHtml}
           </div>
         `;
@@ -5579,8 +5717,9 @@
     }
 
     function collectQuizAnswers() {
-      return currentQuizQuestions.map((question) => {
-        const selectedInputs = Array.from(document.querySelectorAll(`input[data-question-id="${cssEscape(question.questionId)}"]:checked`));
+      const container = document.getElementById('quizQuestionsContainer');
+      return currentQuizQuestions.map((question, index) => {
+        const selectedInputs = Array.from(container.querySelectorAll(`input[name="quiz_answer_${index}"]:checked`));
         return {
           questionId: question.questionId,
           selectedAnswers: selectedInputs.map((input) => input.value)
@@ -5605,31 +5744,24 @@
       submitBtn.disabled = true;
       submitBtn.innerHTML = '資料傳送中...';
 
-      const submitData = {
-        attemptId: currentAttemptId,
-        userEmail: currentUserEmail,
-        videoTitle: VIDEO_TITLE,
-        answers,
-        authContext: (typeof window !== 'undefined' && window.APP_AUTH) ? window.APP_AUTH : null
-      };
+      const course = activeCourse;
+      const attemptId = currentAttemptId;
+      const submitData = isPublishedCourseActive()
+        ? { courseId: course.courseId, attemptId, answers }
+        : { attemptId, userEmail: currentUserEmail, videoTitle: VIDEO_TITLE, answers };
 
       if (typeof google !== 'undefined' && google.script) {
-        google.script.run
-          .withSuccessHandler((response) => {
-            if (!response || response.success === false) {
-              Swal.fire('錯誤', response && response.message ? response.message : '資料儲存失敗，請聯繫系統管理員。', 'error');
-              submitBtn.disabled = false;
-              submitBtn.innerHTML = '送出測驗';
-              return;
-            }
-            showResult(response.score, response.isPassed, response.passingScore || currentPassingScore);
-          })
-          .withFailureHandler(() => {
-            Swal.fire('錯誤', '資料儲存失敗，請聯繫系統管理員。', 'error');
-            submitBtn.disabled = false;
-            submitBtn.innerHTML = '送出測驗';
-          })
-          .submitQuizAttempt(submitData);
+        const rpc = isPublishedCourseActive() ? 'submitLearnerCourseAssessment' : 'submitQuizAttempt';
+        callServer(rpc, submitData).then((response) => {
+          if (activeCourse !== course || currentAttemptId !== attemptId) return;
+          if (!response?.success) throw new Error(response?.message || '資料儲存失敗，請稍後重送。');
+          showResult(response.score, response.isPassed, response.passingScore ?? currentPassingScore);
+        }).catch((error) => {
+          if (activeCourse !== course || currentAttemptId !== attemptId) return;
+          Swal.fire('錯誤', error.message || '資料儲存失敗，請稍後重送。', 'error');
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = '送出測驗';
+        });
         return;
       }
 
@@ -5673,7 +5805,7 @@
         `;
         titleEl.textContent = '很遺憾，測驗未達標準';
         titleEl.style.color = 'var(--color-error)';
-        msgEl.textContent = `您的測驗分數為：${score} 分 (及格標準：${passingScore} 分)。您可以直接重新測驗，系統會重新亂數抽出 10 題。`;
+        msgEl.textContent = `您的測驗分數為：${score} 分 (及格標準：${passingScore} 分)。您可以直接重新測驗，系統會重新抽題。`;
         retryBtn.classList.remove('hidden');
       }
     }
@@ -5758,7 +5890,7 @@
       }
 
       replayPlayer = new YT.Player('quiz-replay-player', {
-        videoId: VIDEO_ID,
+        videoId: getActiveVideoId(),
         playerVars: { controls: 1, rel: 0, modestbranding: 1 },
         events: {
           onReady: (event) => {
@@ -6041,10 +6173,6 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
-    }
-
-    function cssEscape(value) {
-      return String(value || '').replace(/(["\\])/g, '\\$1');
     }
 
     function clamp(value, min, max) {

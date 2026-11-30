@@ -23,37 +23,42 @@ const LEGACY_LEARNER_COURSE = Object.freeze({
 });
 
 function getLearnerCourses(payload) {
-  const course = LEGACY_LEARNER_COURSE;
-  try {
-    const auth = payload && payload.authContext;
-    if (auth && auth.isShadowAuth && (!auth.op || !auth.auth)) {
-      return { success: false, message: '請重新確認登入身分。' };
-    }
-    const identity = resolveAuthenticatedUser_(payload, course.title);
-    if (!identity.email) return { success: false, message: '請先確認登入身分。' };
+  return runLearnerCourseRequest_(() => {
+    const identity = resolveLearnerCourseIdentity_(payload);
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const courses = readPublishedCourses_(spreadsheet);
+    const available = [];
+    const completed = [];
+    const add = (entry) => (entry.status === 'completed' ? completed : available).push(entry);
+    const legacyId = LEGACY_LEARNER_COURSE.courseId;
 
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const progress = findProgressRow_(ss.getSheetByName(QUIZ_CONFIG.progressSheetName),
-      identity.email, course.videoId);
-    const attempts = readCourseAttemptRows_(ss, identity.email, course.title).map((row) => ({
-      date: String(row[0] || '').trim(),
-      score: row[4] === '' ? null : Number(row[4]),
-      passed: String(row[5] || '').trim() === '通過'
-    }));
-    const firstPass = attempts.find((attempt) => attempt.passed);
-    const watchedSeconds = Math.max(0, Number(progress && progress.watchedSecondsCount) || 0);
-    const status = firstPass ? 'completed'
-      : watchedSeconds >= course.requiredWatchSeconds ? 'assessment_pending' : 'watching';
-    const entry = { ...course, watchedSeconds, status };
-    return {
-      success: true,
-      available: firstPass ? [] : [entry],
-      completed: firstPass ? [{ ...entry, completedAt: firstPass.date, attempts }] : []
-    };
-  } catch (error) {
-    console.error('載入個人課程清單失敗:', error);
-    return { success: false, message: '無法載入個人課程，請重試。' };
-  }
+    if (!courses.has(legacyId)) add(readLegacyLearnerCourse_(spreadsheet, identity.email));
+    const visibleCourses = identity.isShadowAuth
+      ? [courses.get(legacyId)].filter(Boolean)
+      : courses.size && isActiveCourseLearner_(identity.email) ? [...courses.values()] : [];
+    if (visibleCourses.length) {
+      const data = readCourseLearningData_(spreadsheet, { email: identity.email });
+      visibleCourses.forEach((course) => {
+        const state = readCourseLearningStates_(spreadsheet, course, data).get(identity.email);
+        add(describeLearnerCourse_(course, identity.email, state));
+      });
+    }
+    return { success: true, available, completed };
+  });
+}
+
+function readLegacyLearnerCourse_(spreadsheet, email) {
+  const course = LEGACY_LEARNER_COURSE;
+  const progress = findProgressRow_(spreadsheet.getSheetByName(QUIZ_CONFIG.progressSheetName),
+    email, course.videoId);
+  const attempts = readCourseAttemptRows_(spreadsheet, email, course.title).map((row) => ({
+    date: String(row[0] || '').trim(),
+    score: row[4] === '' ? null : Number(row[4]),
+    passed: String(row[5] || '').trim() === '通過'
+  }));
+  return { ...course, legacy: true,
+    ...describeCourseLearningState_(course.requiredWatchSeconds,
+      Math.max(0, Number(progress && progress.watchedSecondsCount) || 0), attempts) };
 }
 
 const STATION_EDITOR_CONFIG = {
@@ -1874,7 +1879,7 @@ function loadQuestionBank_() {
 
 function selectQuestions_(questionBank, count) {
   const shuffled = shuffleArray_(questionBank.slice());
-  const bucketMap = {};
+  const bucketMap = Object.create(null);
 
   shuffled.forEach((question) => {
     const key = question.topic || '未分類';
@@ -6676,13 +6681,18 @@ function requireCourseAdmin_() {
   return email;
 }
 
-function readCourseDrafts_(sheet) {
+function readCourseVersions_(sheet) {
   const count = sheet ? sheet.getLastRow() - 1 : 0;
   const drafts = new Map();
-  if (count < 1) return drafts;
+  const published = new Map();
+  if (count < 1) return { drafts, published };
   const rows = sheet.getRange(2, 1, count, COURSE_DRAFT_HEADERS.length).getValues();
   rows.forEach(([id, revision, metadata, question]) => {
-    if (metadata) drafts.set(id, { metadata: JSON.parse(metadata), questions: [], initialRequired: [], requiredEmails: [] });
+    if (metadata) {
+      const version = { metadata: JSON.parse(metadata), questions: [], initialRequired: [], requiredEmails: [] };
+      drafts.set(id, version);
+      if (version.metadata.publishedRevision === revision) published.set(id, version);
+    }
     const draft = drafts.get(id);
     if (!draft || draft.metadata.revision !== revision) throw new Error('課程草稿版本紀錄不完整。');
     if (!question) return;
@@ -6694,7 +6704,24 @@ function readCourseDrafts_(sheet) {
       if (value.required) draft.requiredEmails.push(value.email);
     }
   });
-  return drafts;
+  return { drafts, published };
+}
+
+function readCourseDrafts_(sheet) {
+  return readCourseVersions_(sheet).drafts;
+}
+
+/**
+ * Private shared report read. Returns a Map keyed by course ID. The immutable
+ * published metadata and questions are paired with the latest required roster.
+ */
+function readPublishedCourses_(spreadsheet) {
+  const { drafts, published } = readCourseVersions_(spreadsheet.getSheetByName(COURSE_DRAFT_SHEET));
+  published.forEach((course, id) => {
+    const latest = drafts.get(id);
+    published.set(id, { ...course, requiredEmails: latest.requiredEmails });
+  });
+  return published;
 }
 
 function courseDraftSheet_() {
@@ -6956,4 +6983,350 @@ function adjustCourseRequired(payload) {
       requiredEmails: [...required].sort()
     };
   });
+}
+
+const COURSE_PROGRESS_SHEET = '逐課觀看進度';
+const COURSE_ASSESSMENT_SHEET = '逐課評量紀錄';
+const COURSE_VIDEO_SECONDS = 24 * 60 * 60;
+const COURSE_PROGRESS_RANGE_CELL_SIZE = 40000;
+const COURSE_PROGRESS_HEADERS = [
+  '課程ID', '學員信箱', '影片ID', '有效秒數', '最後播放位置', '最後更新時間',
+  ...Array.from({ length: 13 }, (_, index) => '已觀看區間 ' + (index + 1))
+];
+const COURSE_ASSESSMENT_HEADERS = ['課程ID', '學員信箱', '評量ID', '事件', '摘要', '快照'];
+
+function runLearnerCourseRequest_(run) {
+  try {
+    return run();
+  } catch (error) {
+    console.error('處理學員課程失敗:', error);
+    return { success: false, message: error.message || '無法處理課程，請重試。' };
+  }
+}
+
+function resolveLearnerCourseIdentity_(payload) {
+  const auth = payload && payload.authContext;
+  if (auth && auth.isShadowAuth && (!auth.op || !auth.auth)) {
+    throw new Error('請重新確認登入身分。');
+  }
+  const identity = resolveAuthenticatedUser_(payload, LEGACY_LEARNER_COURSE.title);
+  if (!identity.email) throw new Error('請先確認登入身分。');
+  return identity;
+}
+
+function isActiveCourseLearner_(email) {
+  const sheet = getRequiredSheet_(getMasterSpreadsheet_(), STATION_EDITOR_CONFIG.personnelSheetName);
+  return readPersonnelRecords_(sheet).some((person) => person.email === email && person.status !== '離職');
+}
+
+function requirePublishedCourseLearner_(payload, run, write = false) {
+  return runLearnerCourseRequest_(() => {
+    const identity = resolveLearnerCourseIdentity_(payload);
+    if ((identity.isShadowAuth && payload?.courseId !== LEGACY_LEARNER_COURSE.courseId) ||
+        (!identity.isShadowAuth && !isActiveCourseLearner_(identity.email))) {
+      throw new Error('您沒有此課程的修課資格。');
+    }
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const readAndRun = () => {
+      const course = readPublishedCourses_(spreadsheet).get(payload?.courseId);
+      if (!course) throw new Error('找不到已發布的課程。');
+      return run(spreadsheet, course, identity.email);
+    };
+    if (!write) return readAndRun();
+    const lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+    try {
+      return readAndRun();
+    } finally {
+      lock.releaseLock();
+    }
+  });
+}
+
+function readLearningRows_(sheet, width) {
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  return count > 0 ? sheet.getRange(2, 1, count, width).getValues() : [];
+}
+
+function readCourseLearningData_(spreadsheet, filter = {}) {
+  const courses = new Map();
+  const assessments = new Map();
+  const matches = (courseId, email) =>
+    (!filter.courseId || courseId === filter.courseId) && (!filter.email || email === filter.email);
+
+  function learnerState(courseId, email) {
+    if (!courses.has(courseId)) courses.set(courseId, new Map());
+    const learners = courses.get(courseId);
+    if (!learners.has(email)) learners.set(email, { progressByVideo: new Map(), attempts: [] });
+    return learners.get(email);
+  }
+
+  const progressSheet = spreadsheet.getSheetByName(COURSE_PROGRESS_SHEET);
+  readLearningRows_(progressSheet, COURSE_PROGRESS_HEADERS.length).forEach((row, index) => {
+    const [courseId, email, videoId, watchedSecondsCount, lastPlaybackPosition, updatedAt, ...ranges] = row;
+    if (!courseId || !email || !matches(courseId, email)) return;
+    learnerState(courseId, email).progressByVideo.set(videoId, {
+      rowNumber: index + 2, watchedSecondsCount, lastPlaybackPosition,
+      updatedAt: normalizeIsoTimestamp_(updatedAt),
+      watchedRanges: ranges.filter(Boolean).map((cell) => JSON.parse(cell)).join('')
+    });
+  });
+
+  const assessmentSheet = spreadsheet.getSheetByName(COURSE_ASSESSMENT_SHEET);
+  readLearningRows_(assessmentSheet, COURSE_ASSESSMENT_HEADERS.length - 1).forEach((row, index) => {
+    const [courseId, email, attemptId, event, raw] = row;
+    if (!courseId || !email || !matches(courseId, email)) return;
+    if (event === 'started') {
+      assessments.set(attemptId, { courseId, email, rowNumber: index + 2, ...JSON.parse(raw) });
+    } else if (event === 'submitted') {
+      const result = { attemptId, ...JSON.parse(raw) };
+      const attempt = assessments.get(attemptId);
+      if (attempt) attempt.result = result;
+      learnerState(courseId, email).attempts.push(result);
+    }
+  });
+  return { courses, assessments };
+}
+
+function describeCourseLearningState_(requiredWatchSeconds, watchedSeconds, attempts) {
+  const firstPass = attempts.find((attempt) => attempt.passed);
+  return {
+    watchedSeconds,
+    status: firstPass ? 'completed' : watchedSeconds >= requiredWatchSeconds ? 'assessment_pending' : 'watching',
+    ...(firstPass ? { completedAt: firstPass.date } : {}),
+    attempts
+  };
+}
+
+/**
+ * Private shared report read. Keys are normalized learner emails. A missing
+ * learner has no activity. States supply watchedSeconds, status, attempts,
+ * optional completedAt and the internal per-source progressByVideo map.
+ */
+function readCourseLearningStates_(spreadsheet, course, data) {
+  const courseId = course.metadata.courseId;
+  const learning = data || readCourseLearningData_(spreadsheet, { courseId });
+  const states = new Map();
+  const learners = learning.courses.get(courseId);
+  learners?.forEach(({ progressByVideo, attempts }, email) => {
+    let watchedSeconds = 0;
+    progressByVideo.forEach((progress) => { watchedSeconds += progress.watchedSecondsCount; });
+    states.set(email, {
+      progressByVideo,
+      ...describeCourseLearningState_(course.metadata.watchMinutes * 60, watchedSeconds, attempts)
+    });
+  });
+  return states;
+}
+
+function readLearnerCourseState_(spreadsheet, course, email) {
+  const data = readCourseLearningData_(spreadsheet, { courseId: course.metadata.courseId, email });
+  return readCourseLearningStates_(spreadsheet, course, data).get(email);
+}
+
+function describeLearnerCourse_(course, email, state) {
+  const { courseId, title, description, videoId, revision, watchMinutes, questionCount, passingScore } = course.metadata;
+  const requiredWatchSeconds = watchMinutes * 60;
+  const learning = state || describeCourseLearningState_(requiredWatchSeconds, 0, []);
+  const { watchedSeconds, status, completedAt, attempts } = learning;
+  return {
+    courseId, title, description, videoId, revision, questionCount, passingScore, requiredWatchSeconds,
+    required: course.requiredEmails.includes(email), watchedSeconds, status, attempts,
+    ...(completedAt ? { completedAt } : {})
+  };
+}
+
+function visibleCourseProgress_(progress) {
+  if (!progress) return null;
+  const { watchedRanges, watchedSecondsCount, lastPlaybackPosition, updatedAt } = progress;
+  return { watchedRanges, watchedSecondsCount, lastPlaybackPosition, updatedAt };
+}
+
+function getLearnerCourseDetail(payload) {
+  return requirePublishedCourseLearner_(payload, (spreadsheet, course, email) => {
+    const state = readLearnerCourseState_(spreadsheet, course, email);
+    const entry = describeLearnerCourse_(course, email, state);
+    const progress = state?.progressByVideo.get(entry.videoId);
+    return { success: true, ...entry, progress: visibleCourseProgress_(progress) };
+  });
+}
+
+function parseCourseWatchRanges_(raw) {
+  if (typeof raw !== 'string' || raw.length > COURSE_VIDEO_SECONDS * 12) {
+    throw new Error('觀看區間格式不正確。');
+  }
+  if (!raw) return [];
+  return raw.split('|').map((part) => {
+    if (!/^\d{1,5}-\d{1,5}$/.test(part)) throw new Error('觀看區間格式不正確。');
+    const [start, end] = part.split('-').map(Number);
+    if (end < start || end >= COURSE_VIDEO_SECONDS) throw new Error('觀看區間超出範圍。');
+    return [start, end];
+  });
+}
+
+function mergeCourseWatchRanges_(left, right) {
+  const ranges = [...parseCourseWatchRanges_(left), ...parseCourseWatchRanges_(right)]
+    .sort((a, b) => a[0] - b[0]);
+  const union = [];
+  ranges.forEach(([start, end]) => {
+    const previous = union[union.length - 1];
+    if (previous && start <= previous[1] + 1) {
+      previous[1] = Math.max(previous[1], end);
+    } else {
+      union.push([start, end]);
+    }
+  });
+  return {
+    watchedRanges: union.map(([start, end]) => start + '-' + end).join('|'),
+    watchedSecondsCount: union.reduce((count, [start, end]) => count + end - start + 1, 0)
+  };
+}
+
+function writeCourseLearningRows_(spreadsheet, name, headers, rows, rowNumber) {
+  const sheet = spreadsheet.getSheetByName(name) || spreadsheet.insertSheet(name);
+  const lastRow = sheet.getLastRow();
+  if (!lastRow) rows.unshift(headers);
+  const start = rowNumber || lastRow + 1;
+  const end = start + rows.length - 1;
+  const maxRows = sheet.getMaxRows();
+  if (end > maxRows) sheet.insertRowsAfter(maxRows, Math.max(100, end - maxRows));
+  sheet.getRange(start, 1, rows.length, headers.length).setValues(rows);
+  SpreadsheetApp.flush();
+}
+
+function encodeCourseProgressRow_(courseId, email, videoId, progress) {
+  // Even alternating watched seconds over 24 hours fit 13 cells below the Sheets cell limit.
+  const cells = COURSE_PROGRESS_HEADERS.slice(6).map((_, index) => {
+    const offset = index * COURSE_PROGRESS_RANGE_CELL_SIZE;
+    const chunk = progress.watchedRanges.slice(offset, offset + COURSE_PROGRESS_RANGE_CELL_SIZE);
+    return chunk ? JSON.stringify(chunk) : '';
+  });
+  return [courseId, normalizeEmail_(email), videoId, progress.watchedSecondsCount, progress.lastPlaybackPosition,
+    progress.updatedAt, ...cells];
+}
+
+function syncLearnerCourseProgress(payload) {
+  return requirePublishedCourseLearner_(payload, (spreadsheet, course, email) => {
+    const { courseId, revision, videoId } = course.metadata;
+    if (revision !== payload.revision || videoId !== payload.videoId) {
+      throw new Error('課程版本已變更，請返回課程清單重新載入。');
+    }
+    const state = readLearnerCourseState_(spreadsheet, course, email);
+    const existing = state?.progressByVideo.get(videoId);
+    const watchedSeconds = state?.watchedSeconds || 0;
+    if (state?.status === 'completed') {
+      return { success: true, watchedSeconds, progress: visibleCourseProgress_(existing) };
+    }
+    const position = payload.lastPlaybackPosition;
+    if (!Number.isFinite(position) || position < 0 || position > COURSE_VIDEO_SECONDS) {
+      throw new Error('最後播放位置超出範圍。');
+    }
+    const now = new Date().toISOString();
+    const timestamp = normalizeIsoTimestamp_(payload.updatedAt) || now;
+    const updatedAt = timestamp <= now ? timestamp : now;
+    const positionIsNew = !existing || compareIsoTimestamps_(updatedAt, existing.updatedAt) >= 0;
+    const merged = mergeCourseWatchRanges_(existing?.watchedRanges || '', payload.watchedRanges);
+    const progress = {
+      ...merged,
+      watchedSecondsCount: Math.max(merged.watchedSecondsCount, existing?.watchedSecondsCount || 0),
+      lastPlaybackPosition: positionIsNew ? position : existing.lastPlaybackPosition,
+      updatedAt: positionIsNew ? updatedAt : existing.updatedAt
+    };
+    const row = encodeCourseProgressRow_(courseId, email, videoId, progress);
+    writeCourseLearningRows_(spreadsheet, COURSE_PROGRESS_SHEET, COURSE_PROGRESS_HEADERS, [row], existing?.rowNumber);
+    return { success: true,
+      watchedSeconds: watchedSeconds - (existing?.watchedSecondsCount || 0) + progress.watchedSecondsCount,
+      progress };
+  }, true);
+}
+
+function toPublishedCourseQuestion_(row) {
+  return {
+    questionId: row[0], topic: row[3], type: normalizeQuestionType_(row[4]), prompt: row[5],
+    options: ['A', 'B', 'C', 'D', 'E'].map((code, i) => ({ code, text: row[i + 6] })).filter((option) => option.text),
+    answerCodes: normalizeAnswerCodes_(row[11]), explanation: row[12], source: row[13]
+  };
+}
+
+function startLearnerCourseAssessment(payload) {
+  return requirePublishedCourseLearner_(payload, (spreadsheet, course, email) => {
+    const { courseId, title, revision, questionCount, passingScore } = course.metadata;
+    const state = readLearnerCourseState_(spreadsheet, course, email);
+    if (state?.status === 'completed') throw new Error('您已完成這門課程。');
+    if (state?.status !== 'assessment_pending') throw new Error('請先達到課程觀看門檻。');
+    if (payload.revision !== undefined && payload.revision !== revision) {
+      throw new Error('課程版本已變更，請返回課程清單重新載入。');
+    }
+    const questions = selectQuestions_(course.questions.filter((row) => isEnabledQuestion_(row[1]))
+      .map(toPublishedCourseQuestion_), questionCount);
+    if (questions.length !== questionCount) throw new Error('已發布的課程題庫未達抽題數。');
+    const attemptId = Utilities.getUuid();
+    const metadata = { title, revision, questionCount, passingScore,
+      expiresAt: new Date(Date.now() + QUIZ_CONFIG.cacheSeconds * 1000).toISOString() };
+    const rows = [[courseId, email, attemptId, 'started', JSON.stringify(metadata), '']];
+    questions.forEach((question) => rows.push([courseId, email, attemptId, 'question', '', JSON.stringify(question)]));
+    writeCourseLearningRows_(spreadsheet, COURSE_ASSESSMENT_SHEET, COURSE_ASSESSMENT_HEADERS, rows);
+    return { success: true, attemptId, questionCount, passingScore, questions: questions.map(toQuestionPayload_) };
+  }, true);
+}
+
+function gradeLearnerCourseAssessment_(attempt, questions, answers) {
+  if (!Array.isArray(answers) || answers.length !== attempt.questionCount) {
+    throw new Error('請完整填寫本次評量。');
+  }
+  const answerMap = new Map(answers.map((answer) => {
+    if (!Array.isArray(answer?.selectedAnswers) ||
+        answer.selectedAnswers.some((code) => typeof code !== 'string' || !/^[A-E]$/.test(code))) {
+      throw new Error('請確認每題作答皆有效。');
+    }
+    return [answer.questionId, [...new Set(answer.selectedAnswers)].sort()];
+  }));
+  let correct = 0;
+  const snapshot = questions.map((question) => {
+    const selected = answerMap.get(question.questionId);
+    if (!selected?.length || (question.type !== '複選' && selected.length !== 1) ||
+        selected.some((code) => !question.options.some((option) => option.code === code))) {
+      throw new Error('請確認每題作答皆有效。');
+    }
+    if (arraysEqual_(selected, question.answerCodes)) correct += 1;
+    return selected;
+  });
+  const score = Math.round(correct * 100 / attempt.questionCount);
+  const passed = correct * 100 >= attempt.passingScore * attempt.questionCount;
+  return { score, passed, snapshot };
+}
+
+function submitLearnerCourseAssessment(payload) {
+  return requirePublishedCourseLearner_(payload, (spreadsheet, course, email) => {
+    const { courseId, revision } = course.metadata;
+    const data = readCourseLearningData_(spreadsheet, { courseId, email });
+    const attempt = data.assessments.get(payload.attemptId);
+    if (!attempt || attempt.courseId !== courseId || attempt.email !== email) {
+      throw new Error('找不到本次評量，請重新取得題目。');
+    }
+    const response = (result) => ({
+      success: true, score: result.score, isPassed: result.passed, passingScore: result.passingScore
+    });
+    if (attempt.result) return response(attempt.result);
+    if (attempt.revision !== revision) throw new Error('課程版本已變更，請返回課程清單重新取得評量。');
+    if (attempt.expiresAt <= new Date().toISOString()) throw new Error('本次評量已逾時，請重新取得題目。');
+    const state = readCourseLearningStates_(spreadsheet, course, data).get(email);
+    if (state?.status === 'completed') throw new Error('您已完成這門課程。');
+    if (state?.status !== 'assessment_pending') throw new Error('請先達到課程觀看門檻。');
+    const assessmentSheet = spreadsheet.getSheetByName(COURSE_ASSESSMENT_SHEET);
+    const questions = assessmentSheet
+      .getRange(attempt.rowNumber + 1, 1, attempt.questionCount, COURSE_ASSESSMENT_HEADERS.length)
+      .getValues().map(([storedCourse, storedEmail, storedAttempt, event, , snapshot]) => {
+        if (storedCourse !== courseId || storedEmail !== email || storedAttempt !== payload.attemptId || event !== 'question') {
+          throw new Error('本次評量的題目紀錄不完整，請重新取得題目。');
+        }
+        return JSON.parse(snapshot);
+      });
+    const { score, passed, snapshot } = gradeLearnerCourseAssessment_(attempt, questions, payload.answers);
+    const result = { date: new Date().toISOString(), score, passed, passingScore: attempt.passingScore, revision };
+    writeCourseLearningRows_(spreadsheet, COURSE_ASSESSMENT_SHEET, COURSE_ASSESSMENT_HEADERS, [[
+      courseId, email, payload.attemptId, 'submitted', JSON.stringify(result), JSON.stringify(snapshot)
+    ]]);
+    return response(result);
+  }, true);
 }
