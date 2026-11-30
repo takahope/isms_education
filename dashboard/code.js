@@ -14,6 +14,8 @@ const DASHBOARD_CONFIG = {
   notificationLogSheetName: '通知紀錄'
 };
 
+const DASHBOARD_LEGACY_COURSE_ID = 'legacy-isms-training';
+
 const NOTIFICATION_CASE_STAFF_VIRTUAL_ORG_CODE = '__CASE_STAFF__';
 
 const DASHBOARD_EXCLUDED_PERSONNEL_STATUSES = new Set([
@@ -84,7 +86,6 @@ function isEthicsCommitteeMember_(learner, context) {
 const TRAINING_SHEET_HEADERS = {
   訓練紀錄: ['時間戳記', '姓名', '使用者信箱', '課程名稱', '測驗分數', '測驗結果', '測驗批次ID', '題目數', '及格門檻'],
   觀看進度: ['使用者信箱', '課程名稱', '影片ID', '已觀看區間', '已觀看秒數', '最後播放位置', '最後更新時間', '最後同步來源版本'],
-  通知紀錄: ['時間戳記', '操作者信箱', '課程名稱', '範本類型', '寄送方式', '組織類型', '層級', '組別代碼', '包含下層', '狀態篩選', '人員狀態篩選', '主旨', '收件人數', '成功數', '略過數']
 };
 
 function doGet() {
@@ -166,15 +167,22 @@ function getTrainingDashboardBootstrap() {
     return buildDashboardPermissionResponse_(viewerEmail, false, '您沒有查看學員訓練儀表板的權限。');
   }
 
-  return {
-    success: true,
-    authorized: true,
-    viewerEmail,
-    requiredWatchSeconds: DASHBOARD_CONFIG.requiredWatchSeconds,
-    dashboardUrl: buildDashboardUrl_(),
-    courseTitle: DASHBOARD_CONFIG.defaultCourseTitle,
-    canSendNotifications: canSendDashboardNotifications_(viewerEmail)
-  };
+  try {
+    const { courses, course, courseId } = resolveDashboardReportingCourse_(getTrainingSpreadsheet_());
+    return {
+      success: true,
+      authorized: true,
+      viewerEmail,
+      courseId,
+      courses,
+      requiredWatchSeconds: course ? course.metadata.watchMinutes * 60 : DASHBOARD_CONFIG.requiredWatchSeconds,
+      dashboardUrl: buildDashboardUrl_(),
+      courseTitle: course?.metadata.title || DASHBOARD_CONFIG.defaultCourseTitle,
+      canSendNotifications: canSendDashboardNotifications_(viewerEmail)
+    };
+  } catch (error) {
+    return buildDashboardPermissionResponse_(viewerEmail, true, error.message);
+  }
 }
 
 function getTrainingDashboardData(filters) {
@@ -201,7 +209,7 @@ function getTrainingDashboardData(filters) {
   }
 }
 
-function getTrainingNotificationBootstrap() {
+function getTrainingNotificationBootstrap(payload) {
   const viewerEmail = normalizeEmail_(getCurrentUserEmail());
   if (!canAccessDashboard_(viewerEmail)) {
     return buildDashboardPermissionResponse_(viewerEmail, false, '您沒有查看學員訓練儀表板的權限。');
@@ -210,8 +218,14 @@ function getTrainingNotificationBootstrap() {
     return buildDashboardPermissionResponse_(viewerEmail, true, '您目前沒有寄送課程通知的權限。');
   }
 
-  const context = buildDashboardContext_();
+  let context;
+  try {
+    context = buildDashboardContext_({ courseId: payload?.courseId, skipCourseLearning: true });
+  } catch (error) {
+    return buildDashboardPermissionResponse_(viewerEmail, true, error.message);
+  }
   const orgOptions = buildNotificationOrgOptions_(context.orgNodes);
+  const templateTitle = context.course ? '{{課程名稱}}' : context.courseTitle;
 
   return {
     success: true,
@@ -219,6 +233,7 @@ function getTrainingNotificationBootstrap() {
     viewerEmail,
     canSendNotifications: true,
     dashboardUrl: buildDashboardUrl_(),
+    courseId: context.courseId,
     courseTitle: context.courseTitle,
     placeholderTokensByTemplateType: {
       personalized: ['{{姓名}}', '{{信箱}}', '{{單位}}', '{{職稱}}', '{{課程名稱}}', '{{訓練狀態}}', '{{上課網址}}', '{{修課期限}}'],
@@ -237,8 +252,8 @@ function getTrainingNotificationBootstrap() {
     placeholderTokensByTemplateAndDeliveryMode: buildNotificationPlaceholderTokensByTemplateAndDeliveryMode_(),
     defaultDeliveryModeByTemplateType: buildDefaultDeliveryModeByTemplateType_(),
     defaultTemplateType: 'personalized',
-    templates: buildNotificationTemplates_(context.courseTitle),
-    templatesByDeliveryMode: buildNotificationTemplatesByDeliveryMode_(context.courseTitle),
+    templates: dashboardCourseTemplates_(buildNotificationTemplates_(templateTitle), context.course),
+    templatesByDeliveryMode: dashboardCourseTemplates_(buildNotificationTemplatesByDeliveryMode_(templateTitle), context.course),
     orgOptions,
     personnelStatusOptions: context.personnelStatusOptions
   };
@@ -402,23 +417,117 @@ function buildDashboardAccessDeniedHtml_(viewerEmail) {
 </html>`;
 }
 
-function buildTrainingDashboardData_() {
-  const context = buildDashboardContext_();
+function buildTrainingDashboardData_(filters) {
+  const context = buildDashboardContext_({ courseId: filters?.courseId });
+  const learners = context.course ? context.learners.filter((learner) => learner.required) : context.learners;
+  const kpis = buildDashboardKpis_(learners, new Date());
+  if (context.course) {
+    kpis.optionalCompleted = context.learners.length - learners.length;
+    if (!kpis.total) kpis.completionRate = null;
+  }
   return {
     generatedAt: new Date().toISOString(),
+    courseId: context.courseId,
     courseTitle: context.courseTitle,
-    requiredWatchSeconds: DASHBOARD_CONFIG.requiredWatchSeconds,
-    kpis: buildDashboardKpis_(context.learners, new Date()),
-    units: buildDashboardUnitSummary_(context.learners),
-    alerts: buildDashboardAlerts_(context.learners, new Date()),
+    publishedCourse: Boolean(context.course),
+    requiredWatchSeconds: context.requiredWatchSeconds,
+    kpis,
+    units: buildDashboardUnitSummary_(learners),
+    alerts: buildDashboardAlerts_(learners, new Date()),
     learners: context.learners
   };
+}
+
+// The standalone dashboard reads the same published revisions, roster and learning records as the learner app.
+function readDashboardCourseRows_(spreadsheet, name, width) {
+  const sheet = spreadsheet.getSheetByName(name);
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  return count > 0 ? sheet.getRange(2, 1, count, width).getValues() : [];
+}
+
+function resolveDashboardReportingCourse_(spreadsheet, requestedId) {
+  const latest = new Map();
+  const published = new Map();
+  readDashboardCourseRows_(spreadsheet, '課程草稿版本', 4).forEach(([id, revision, rawMetadata, rawItem]) => {
+    if (rawMetadata) {
+      const metadata = JSON.parse(rawMetadata);
+      const record = { metadata, requiredEmails: new Set() };
+      latest.set(id, record);
+      if (metadata.publishedRevision === revision) published.set(id, record);
+    }
+    const record = latest.get(id);
+    if (!record || record.metadata.revision !== revision) throw new Error('課程草稿版本紀錄不完整。');
+    if (rawItem && String(rawItem).startsWith('{')) {
+      const item = JSON.parse(rawItem);
+      if (item.required) record.requiredEmails.add(normalizeEmail_(item.email));
+    }
+  });
+  const courseId = requestedId ?? DASHBOARD_LEGACY_COURSE_ID;
+  const record = published.get(courseId);
+  if (!record && courseId !== DASHBOARD_LEGACY_COURSE_ID) throw new Error('找不到已發布的課程。');
+  const course = record ? { metadata: record.metadata, requiredEmails: latest.get(courseId).requiredEmails } : null;
+  const courses = Array.from(published.values(), ({ metadata }) => ({ courseId: metadata.courseId, title: metadata.title }));
+  if (!published.has(DASHBOARD_LEGACY_COURSE_ID)) courses.unshift({
+    courseId: DASHBOARD_LEGACY_COURSE_ID, title: DASHBOARD_CONFIG.defaultCourseTitle
+  });
+  return { courseId, course, courses };
+}
+
+function readDashboardCourseLearners_(spreadsheet, course, roster, requiredWatchSeconds) {
+  const courseId = course.metadata.courseId;
+  const learning = new Map();
+  function stateFor(email) {
+    if (!learning.has(email)) learning.set(email, { progress: new Map(), attempts: [] });
+    return learning.get(email);
+  }
+  readDashboardCourseRows_(spreadsheet, '逐課觀看進度', 6).forEach(([id, email, videoId, seconds, position, updatedAt]) => {
+    if (id === courseId) stateFor(email).progress.set(videoId, { seconds, position, updatedAt });
+  });
+  readDashboardCourseRows_(spreadsheet, '逐課評量紀錄', 5).forEach(([id, email, , event, raw]) => {
+    if (id === courseId && event === 'submitted') stateFor(email).attempts.push(JSON.parse(raw));
+  });
+
+  const people = new Map(roster.map((learner) => [learner.email, learner]));
+  const reportEmails = new Set(course.requiredEmails);
+  learning.forEach((state, email) => {
+    if (state.attempts.some((attempt) => attempt.passed)) reportEmails.add(email);
+  });
+  return Array.from(reportEmails, (email) => {
+    const learner = people.get(email);
+    const { progress, attempts } = learning.get(email) || { progress: new Map(), attempts: [] };
+    const watchedSecondsCount = Array.from(progress.values()).reduce((sum, video) => sum + video.seconds, 0);
+    const mostRecentVideo = Array.from(progress.values()).reduce((previous, video) =>
+      compareDashboardTimestamps_(video.updatedAt, previous?.updatedAt) >= 0 ? video : previous, null);
+    const latestAttempt = attempts.reduce((previous, attempt) =>
+      compareDashboardTimestamps_(attempt.date, previous?.date) >= 0 ? attempt : previous, null);
+    const hasPassed = attempts.some((attempt) => attempt.passed);
+    const watchCompleted = watchedSecondsCount >= requiredWatchSeconds;
+    const status = hasPassed ? 'completed'
+      : watchCompleted ? 'pending_quiz'
+      : watchedSecondsCount || attempts.length ? 'in_progress' : 'not_started';
+    return {
+      ...learner, email, name: learner?.name || email, hasPersonnel: Boolean(learner),
+      required: course.requiredEmails.has(email), courseTitle: course.metadata.title,
+      status, statusLabel: status === 'pending_quiz' ? '待通過評量' : getLearnerStatusLabel_(status),
+      watchedSecondsCount, watchedPercent: Math.min(100, Math.round(watchedSecondsCount / requiredWatchSeconds * 100)),
+      watchCompleted, hasPassed,
+      lastPlaybackPosition: mostRecentVideo?.position || 0,
+      progressUpdatedAt: mostRecentVideo?.updatedAt || '',
+      lastActivityAt: getLatestTimestampString_(mostRecentVideo?.updatedAt, latestAttempt?.date),
+      bestScore: attempts.reduce((max, attempt) => Math.max(max, attempt.score), 0),
+      latestScore: latestAttempt?.score ?? null, latestResult: latestAttempt ? (latestAttempt.passed ? '通過' : '未通過') : '',
+      latestAttemptAt: latestAttempt?.date || '', attemptCount: attempts.length,
+      hasAnyActivity: Boolean(watchedSecondsCount || attempts.length)
+    };
+  });
 }
 
 function buildDashboardContext_(options) {
   const opts = options || {};
   const masterSS = getMasterSpreadsheet_();
   const trainingSS = getTrainingSpreadsheet_();
+  const { courseId, course } = resolveDashboardReportingCourse_(trainingSS, opts.courseId);
+  const requiredWatchSeconds = course ? course.metadata.watchMinutes * 60 : DASHBOARD_CONFIG.requiredWatchSeconds;
   const personnelSheet = getRequiredSheet_(masterSS, DASHBOARD_CONFIG.personnelSheetName);
   const assignmentSheet = getOptionalSheet_(masterSS, DASHBOARD_CONFIG.assignmentSheetName);
   const orgSheet = getOptionalSheet_(masterSS, DASHBOARD_CONFIG.orgSheetName);
@@ -428,11 +537,11 @@ function buildDashboardContext_(options) {
   const orgNodes = orgSheet ? readOrgNodes_(orgSheet) : [];
   const orgNodeMap = buildOrgNodeMap_(orgNodes);
   const assignmentSummaries = buildDashboardAssignmentSummaryByEmail_(assignments, orgNodeMap);
-  const trainingRecords = loadTrainingRecords_(trainingSS);
-  const progressRecords = loadProgressRecords_(trainingSS);
+  const trainingRecords = course ? [] : loadTrainingRecords_(trainingSS);
+  const progressRecords = course ? [] : loadProgressRecords_(trainingSS);
   const quizByEmail = buildQuizSummaryByEmail_(trainingRecords);
   const progressByEmail = buildProgressSummaryByEmail_(progressRecords);
-  const learners = [];
+  let learners = [];
   const personnelStatusOptions = collectPersonnelStatusOptions_(personnelRows);
 
   for (let i = 1; i < personnelRows.length; i += 1) {
@@ -484,6 +593,9 @@ function buildDashboardContext_(options) {
     });
   }
 
+  if (course && !opts.skipCourseLearning) {
+    learners = readDashboardCourseLearners_(trainingSS, course, learners, requiredWatchSeconds);
+  }
   learners.sort((left, right) => {
     const statusDiff = getDashboardStatusSortOrder_(left.status) - getDashboardStatusSortOrder_(right.status);
     if (statusDiff !== 0) return statusDiff;
@@ -497,7 +609,8 @@ function buildDashboardContext_(options) {
     assignments,
     orgNodes,
     orgNodeMap,
-    courseTitle: resolveDashboardCourseTitle_(learners),
+    courseId, course, requiredWatchSeconds,
+    courseTitle: course?.metadata.title || resolveDashboardCourseTitle_(learners),
     personnelStatusOptions
   };
 }
@@ -1269,6 +1382,32 @@ function buildLeadershipReminderGenericTemplate_(courseTitle) {
   };
 }
 
+function dashboardCourseTemplates_(templates, course) {
+  if (!course) return templates;
+  if (typeof templates === 'string') return templates
+    .replace(/本次課程可同時(?:列計|折抵)[^。]*。/g, '')
+    .replace(/觀看滿指定時數/g, '觀看滿 {{應觀看分鐘數}} 分鐘')
+    .replace(/70 分/g, '{{及格分數}} 分');
+  return Object.fromEntries(Object.entries(templates).map(([key, value]) => [key, dashboardCourseTemplates_(value, course)]));
+}
+
+function fillDashboardCourseRules_(templates, course) {
+  if (!course || !templates) return templates;
+  if (typeof templates === 'string') return templates
+    .replace(/\{\{應觀看分鐘數\}\}/g, String(course.metadata.watchMinutes))
+    .replace(/\{\{及格分數\}\}/g, String(course.metadata.passingScore));
+  return Object.fromEntries(Object.entries(templates).map(([key, value]) => [key, fillDashboardCourseRules_(value, course)]));
+}
+
+function dashboardNotificationScope_(context, recipients) {
+  if (!context.course) return { courseId: context.courseId };
+  const addressed = new Set(recipients.flatMap((email) => String(email || '').split(',').map(normalizeEmail_)));
+  return {
+    courseId: context.courseId,
+    unsendableCount: context.requiredTargets.filter((learner) => !addressed.has(learner.email)).length
+  };
+}
+
 function executeTrainingNotification_(payload, options) {
   const dryRun = Boolean(options && options.dryRun);
   const viewerEmail = normalizeEmail_(getCurrentUserEmail());
@@ -1281,8 +1420,18 @@ function executeTrainingNotification_(payload, options) {
 
   try {
     const normalizedPayload = normalizeNotificationPayload_(payload);
-    const context = buildDashboardContext_({ includePartnerUnits: true });
-    const trainingCourseUrl = getTrainingCourseUrl_();
+    const context = buildDashboardContext_({ includePartnerUnits: true, courseId: payload?.courseId });
+    let trainingCourseUrl = getTrainingCourseUrl_();
+    if (context.course) {
+      const initial = normalizedPayload.templateType === 'org_group_initial' || normalizedPayload.templateType.includes('announcement');
+      context.requiredTargets = context.learners.filter((learner) => learner.required && (initial || learner.status !== 'completed'));
+      context.learners = context.requiredTargets.filter((learner) => learner.hasPersonnel);
+      normalizedPayload.template = fillDashboardCourseRules_(normalizedPayload.template, context.course);
+      normalizedPayload.layeredTemplates = fillDashboardCourseRules_(normalizedPayload.layeredTemplates, context.course);
+      if (context.courseId !== DASHBOARD_LEGACY_COURSE_ID) {
+        trainingCourseUrl += (trainingCourseUrl.includes('?') ? '&' : '?') + 'courseId=' + encodeURIComponent(context.courseId);
+      }
+    }
     if (normalizedPayload.templateType === 'case_staff_layered_reminder') {
       return executeCaseStaffLayeredNotification_(normalizedPayload, context, trainingCourseUrl, viewerEmail, dryRun);
     }
@@ -1290,6 +1439,7 @@ function executeTrainingNotification_(payload, options) {
       return executeOrgGroupNotification_(normalizedPayload, context, trainingCourseUrl, viewerEmail, dryRun);
     }
     const selection = selectNotificationRecipients_(context, normalizedPayload);
+    const scope = dashboardNotificationScope_(context, selection.recipients.map(({ email }) => email));
     const templateContext = buildNotificationTemplateContext_(context, normalizedPayload);
     const isSingleBccDelivery = normalizedPayload.deliveryMode === 'single_bcc';
     const isDirectDelivery = normalizedPayload.deliveryMode === 'direct';
@@ -1306,8 +1456,8 @@ function executeTrainingNotification_(payload, options) {
       ? applyNotificationTemplate_(normalizedPayload.template.subject, previewRecipient, context.courseTitle, trainingCourseUrl, templateContext)
       : applyGenericNotificationTemplate_(normalizedPayload.template.subject, context.courseTitle, trainingCourseUrl, templateContext);
     const sampleHtmlBody = previewRecipient
-      ? applyNotificationTemplate_(normalizedPayload.template.htmlBody, previewRecipient, context.courseTitle, trainingCourseUrl, templateContext)
-      : applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext);
+      ? applyNotificationTemplate_(normalizedPayload.template.htmlBody, previewRecipient, context.courseTitle, trainingCourseUrl, templateContext, true)
+      : applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext, true);
 
     if (dryRun) {
       return {
@@ -1315,6 +1465,7 @@ function executeTrainingNotification_(payload, options) {
         authorized: true,
         viewerEmail,
         mode: 'preview',
+        ...scope,
         courseTitle: context.courseTitle,
         criteriaSummary: buildNotificationCriteriaSummary_(normalizedPayload),
         templateType: normalizedPayload.templateType,
@@ -1329,6 +1480,10 @@ function executeTrainingNotification_(payload, options) {
       };
     }
 
+    if (context.course && !selection.recipients.length) {
+      return { success: false, ...scope, message: '目前沒有符合條件的收件人。' };
+    }
+
     console.log(
       '[sendTrainingNotification] viewer=%s deliveryMode=%s template=%s recipients=%s skipped=%s quota=%s',
       viewerEmail,
@@ -1339,6 +1494,7 @@ function executeTrainingNotification_(payload, options) {
       safeMailQuota_()
     );
 
+    const notificationLog = getDashboardNotificationLog_();
     const failures = [];
     let sentCount = 0;
     if (isSingleBccDelivery) {
@@ -1347,7 +1503,7 @@ function executeTrainingNotification_(payload, options) {
         throw new Error('目前沒有可寄送的公告收件人。');
       }
       const bccSubject = applyGenericNotificationTemplate_(normalizedPayload.template.subject, context.courseTitle, trainingCourseUrl, templateContext);
-      const bccHtmlBody = applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext);
+      const bccHtmlBody = applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext, true);
       const bccBatches = chunkArray_(bccRecipients, DASHBOARD_CONFIG.bccBatchSize);
       console.log(
         '[sendTrainingNotification] single_bcc to=%s bccCount=%s batches=%s batchSize=%s',
@@ -1386,7 +1542,7 @@ function executeTrainingNotification_(payload, options) {
       }
       const ccEmails = normalizedPayload.cc || [];
       const directSubject = applyGenericNotificationTemplate_(normalizedPayload.template.subject, context.courseTitle, trainingCourseUrl, templateContext);
-      const directHtmlBody = applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext);
+      const directHtmlBody = applyGenericNotificationTemplate_(normalizedPayload.template.htmlBody, context.courseTitle, trainingCourseUrl, templateContext, true);
       console.log('[sendTrainingNotification] direct toCount=%s ccCount=%s', toEmails.length, ccEmails.length);
       try {
         const mailOptions = {
@@ -1408,7 +1564,7 @@ function executeTrainingNotification_(payload, options) {
     } else {
       selection.recipients.forEach((recipient) => {
         const subject = applyNotificationTemplate_(normalizedPayload.template.subject, recipient, context.courseTitle, trainingCourseUrl, templateContext);
-        const htmlBody = applyNotificationTemplate_(normalizedPayload.template.htmlBody, recipient, context.courseTitle, trainingCourseUrl, templateContext);
+        const htmlBody = applyNotificationTemplate_(normalizedPayload.template.htmlBody, recipient, context.courseTitle, trainingCourseUrl, templateContext, true);
         try {
           MailApp.sendEmail({
             to: recipient.email,
@@ -1431,20 +1587,24 @@ function executeTrainingNotification_(payload, options) {
       });
     }
 
-    appendNotificationLog_({
+    const logStatus = appendNotificationLog_({
       operatorEmail: viewerEmail,
+      courseId: context.courseId,
       courseTitle: context.courseTitle,
       payload: normalizedPayload,
       recipientCount: selection.recipients.length,
       sentCount,
-      skippedCount: selection.skipped.length + failures.length
-    });
+      skippedCount: selection.skipped.length,
+      failureCount: failures.length
+    }, notificationLog);
 
     return {
       success: true,
       authorized: true,
       viewerEmail,
       mode: 'send',
+      ...logStatus,
+      ...scope,
       courseTitle: context.courseTitle,
       criteriaSummary: buildNotificationCriteriaSummary_(normalizedPayload),
       templateType: normalizedPayload.templateType,
@@ -1593,6 +1753,7 @@ function getRequiredLayeredTemplateKeys_(layeredTargetRole) {
 
 function executeCaseStaffLayeredNotification_(payload, context, trainingCourseUrl, viewerEmail, dryRun) {
   const selection = selectCaseStaffLayeredRecipients_(context, payload);
+  const scope = dashboardNotificationScope_(context, selection.recipients.filter(({ roleKey }) => roleKey === 'case_staff').map(({ email }) => email));
   const templateContext = buildNotificationTemplateContext_(context, payload);
   const sampleMessages = buildLayeredSampleMessages_(payload, selection, context.courseTitle, trainingCourseUrl, templateContext);
   const primarySampleMessage = sampleMessages[0] || { subject: '', htmlBody: '' };
@@ -1603,6 +1764,7 @@ function executeCaseStaffLayeredNotification_(payload, context, trainingCourseUr
       authorized: true,
       viewerEmail,
       mode: 'preview',
+      ...scope,
       courseTitle: context.courseTitle,
       criteriaSummary: buildNotificationCriteriaSummary_(payload),
       templateType: payload.templateType,
@@ -1619,12 +1781,16 @@ function executeCaseStaffLayeredNotification_(payload, context, trainingCourseUr
     };
   }
 
+  if (context.course && !selection.recipients.length) {
+    return { success: false, ...scope, message: '目前沒有符合條件的收件人。' };
+  }
+  const notificationLog = getDashboardNotificationLog_();
   const failures = [];
   let sentCount = 0;
   selection.recipients.forEach((recipient) => {
     const template = getLayeredTemplateForRole_(payload.layeredTemplates, recipient.roleKey);
     const subject = applyLayeredNotificationTemplate_(template.subject, recipient, context.courseTitle, trainingCourseUrl, templateContext);
-    const htmlBody = applyLayeredNotificationTemplate_(template.htmlBody, recipient, context.courseTitle, trainingCourseUrl, templateContext);
+    const htmlBody = applyLayeredNotificationTemplate_(template.htmlBody, recipient, context.courseTitle, trainingCourseUrl, templateContext, true);
     try {
       MailApp.sendEmail({
         to: recipient.email,
@@ -1642,20 +1808,24 @@ function executeCaseStaffLayeredNotification_(payload, context, trainingCourseUr
     }
   });
 
-  appendNotificationLog_({
+  const logStatus = appendNotificationLog_({
     operatorEmail: viewerEmail,
+    courseId: context.courseId,
     courseTitle: context.courseTitle,
     payload,
     recipientCount: selection.recipients.length,
     sentCount,
-    skippedCount: selection.skipped.length + failures.length
-  });
+    skippedCount: selection.skipped.length,
+    failureCount: failures.length
+  }, notificationLog);
 
   return {
     success: true,
     authorized: true,
     viewerEmail,
     mode: 'send',
+    ...logStatus,
+    ...scope,
     courseTitle: context.courseTitle,
     criteriaSummary: buildNotificationCriteriaSummary_(payload),
     templateType: payload.templateType,
@@ -1960,12 +2130,8 @@ function executeOrgGroupNotification_(payload, context, trainingCourseUrl, viewe
       '{{未完成清單}}': buildOrgGroupIncompleteListHtml_(group.toMembers),
       '{{修課期限}}': formatChineseDeadlineDate_(payload.deadlineDate)
     };
-    let subject = String(payload.template && payload.template.subject || '');
-    let htmlBody = String(payload.template && payload.template.htmlBody || '');
-    Object.keys(replacements).forEach((token) => {
-      subject = subject.split(token).join(replacements[token]);
-      htmlBody = htmlBody.split(token).join(replacements[token]);
-    });
+    const subject = applyDashboardNotificationTokens_(payload.template?.subject, replacements);
+    const htmlBody = applyDashboardNotificationTokens_(payload.template?.htmlBody, replacements, true);
 
     const toEmails = Array.from(new Set(group.toMembers.map((m) => normalizeEmail_(m.email)).filter(Boolean)));
     const ccEmails = Array.from(new Set(group.ccMembers.map((m) => normalizeEmail_(m.email)).filter(Boolean)))
@@ -1989,6 +2155,7 @@ function executeOrgGroupNotification_(payload, context, trainingCourseUrl, viewe
   const totalRecipients = sampleGroups.reduce((acc, g) => acc + g.toCount, 0);
   const totalCc = sampleGroups.reduce((acc, g) => acc + g.ccCount, 0);
   const primarySample = sampleGroups[0] || { subject: '', htmlBody: '' };
+  const scope = dashboardNotificationScope_(context, sampleGroups.flatMap(({ toEmails }) => toEmails));
 
   if (dryRun) {
     const flattenedRecipients = [];
@@ -2022,6 +2189,7 @@ function executeOrgGroupNotification_(payload, context, trainingCourseUrl, viewe
       authorized: true,
       viewerEmail,
       mode: 'preview',
+      ...scope,
       courseTitle: context.courseTitle,
       criteriaSummary: buildNotificationCriteriaSummary_(payload),
       templateType: payload.templateType,
@@ -2044,6 +2212,10 @@ function executeOrgGroupNotification_(payload, context, trainingCourseUrl, viewe
     };
   }
 
+  if (context.course && !sampleGroups.length) {
+    return { success: false, ...scope, message: '目前沒有符合條件的收件人。' };
+  }
+  const notificationLog = getDashboardNotificationLog_();
   const failures = [];
   let sentCount = 0;
 
@@ -2069,20 +2241,24 @@ function executeOrgGroupNotification_(payload, context, trainingCourseUrl, viewe
     }
   });
 
-  appendNotificationLog_({
+  const logStatus = appendNotificationLog_({
     operatorEmail: viewerEmail,
+    courseId: context.courseId,
     courseTitle: context.courseTitle,
     payload,
     recipientCount: totalRecipients,
     sentCount,
-    skippedCount: selection.skippedGroups.length + failures.length
-  });
+    skippedCount: selection.skippedGroups.length,
+    failureCount: failures.length
+  }, notificationLog);
 
   return {
     success: true,
     authorized: true,
     viewerEmail,
     mode: 'send',
+    ...logStatus,
+    ...scope,
     courseTitle: context.courseTitle,
     criteriaSummary: buildNotificationCriteriaSummary_(payload),
     templateType: payload.templateType,
@@ -2114,7 +2290,7 @@ function buildLayeredSampleMessages_(payload, selection, courseTitle, trainingCo
         roleLabel: recipient.roleLabel || role.roleLabel,
         recipientName: recipient.name || recipient.email || '',
         subject: applyLayeredNotificationTemplate_(template.subject, recipient, courseTitle, trainingCourseUrl, templateContext),
-        htmlBody: applyLayeredNotificationTemplate_(template.htmlBody, recipient, courseTitle, trainingCourseUrl, templateContext)
+        htmlBody: applyLayeredNotificationTemplate_(template.htmlBody, recipient, courseTitle, trainingCourseUrl, templateContext, true)
       };
     })
     .filter(Boolean);
@@ -2267,7 +2443,7 @@ function selectCaseStaffLayeredRecipients_(context, payload) {
   }
 
   const stationManagerRecipients = Array.from(stationManagerMap.values()).map(finalizeLayeredSummaryRecipient_);
-  const teamLeadRecipients = sharedTeamLeadSummary
+  const teamLeadRecipients = sharedTeamLeadSummary && (!context.course || sharedTeamLeadSummary.members.length)
     ? [finalizeLayeredSummaryRecipient_(sharedTeamLeadSummary)]
     : [];
   const recipients = caseStaffRecipients.concat(stationManagerRecipients, teamLeadRecipients);
@@ -2425,7 +2601,7 @@ function getLayeredTemplateForRole_(templates, roleKey) {
   return templates.caseStaff;
 }
 
-function applyLayeredNotificationTemplate_(template, recipient, courseTitle, trainingCourseUrl, templateContext) {
+function applyLayeredNotificationTemplate_(template, recipient, courseTitle, trainingCourseUrl, templateContext, html) {
   let leaderGreeting = recipient.name || '';
   if (recipient.roleKey === 'team_lead') {
     const leadMembers = Array.isArray(recipient.leadMembers) ? recipient.leadMembers : [];
@@ -2457,11 +2633,7 @@ function applyLayeredNotificationTemplate_(template, recipient, courseTitle, tra
     '{{修課期限}}': typeof formatChineseDeadlineDate_ === 'function' ? formatChineseDeadlineDate_(templateContext && templateContext.deadlineDate) : ''
   };
 
-  let output = String(template || '');
-  Object.keys(replacements).forEach((token) => {
-    output = output.split(token).join(String(replacements[token]));
-  });
-  return output;
+  return applyDashboardNotificationTokens_(template, replacements, html);
 }
 
 function selectNotificationRecipients_(context, payload) {
@@ -2600,7 +2772,7 @@ function formatChineseDeadlineDate_(dateStr) {
   return str;
 }
 
-function applyNotificationTemplate_(template, recipient, courseTitle, trainingCourseUrl, templateContext) {
+function applyNotificationTemplate_(template, recipient, courseTitle, trainingCourseUrl, templateContext, html) {
   const replacements = {
     '{{姓名}}': recipient.name || '',
     '{{信箱}}': recipient.email || '',
@@ -2614,15 +2786,10 @@ function applyNotificationTemplate_(template, recipient, courseTitle, trainingCo
     '{{修課期限}}': typeof formatChineseDeadlineDate_ === 'function' ? formatChineseDeadlineDate_(templateContext && templateContext.deadlineDate) : ''
   };
 
-  let output = String(template || '');
-  Object.keys(replacements).forEach((token) => {
-    output = output.split(token).join(String(replacements[token]));
-  });
-  return output;
+  return applyDashboardNotificationTokens_(template, replacements, html);
 }
 
-function applyGenericNotificationTemplate_(template, courseTitle, trainingCourseUrl, templateContext) {
-  let output = String(template || '');
+function applyGenericNotificationTemplate_(template, courseTitle, trainingCourseUrl, templateContext, html) {
   const replacements = {
     '{{課程名稱}}': courseTitle || DASHBOARD_CONFIG.defaultCourseTitle,
     '{{上課網址}}': trainingCourseUrl || '',
@@ -2630,10 +2797,15 @@ function applyGenericNotificationTemplate_(template, courseTitle, trainingCourse
     '{{駐站管理稱呼}}': templateContext && templateContext.stationManagerGreeting || '',
     '{{修課期限}}': typeof formatChineseDeadlineDate_ === 'function' ? formatChineseDeadlineDate_(templateContext && templateContext.deadlineDate) : ''
   };
-  Object.keys(replacements).forEach((token) => {
-    output = output.split(token).join(String(replacements[token]));
+  return applyDashboardNotificationTokens_(template, replacements, html);
+}
+
+function applyDashboardNotificationTokens_(template, replacements, html) {
+  return String(template || '').replace(/\{\{[^{}]+\}\}/g, (token) => {
+    if (!Object.prototype.hasOwnProperty.call(replacements, token)) return token;
+    const value = String(replacements[token]);
+    return html && token !== '{{未完成清單}}' && token !== '{{未完成人員名單}}' ? escapeHtml_(value) : value;
   });
-  return output;
 }
 
 function buildNotificationTemplateContext_(context, payload) {
@@ -2697,27 +2869,82 @@ function getTrainingCourseUrl_() {
   return String(ENV.TRAINING_COURSE_URL || '').trim();
 }
 
-function appendNotificationLog_(entry) {
-  const ss = getTrainingSpreadsheet_();
-  const sheet = getOrCreateSheetWithHeaders_(ss, DASHBOARD_CONFIG.notificationLogSheetName, TRAINING_SHEET_HEADERS[DASHBOARD_CONFIG.notificationLogSheetName]);
-  sheet.appendRow([
-    Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy/MM/dd HH:mm:ss'),
-    entry.operatorEmail || '',
-    entry.courseTitle || '',
-    getNotificationTemplateLabel_(entry.payload.templateType),
-    getNotificationDeliveryModeLabel_(entry.payload.deliveryMode),
-    entry.payload.target.orgType || '',
-    isCaseStaffVirtualTarget_(entry.payload.target.orgCode) ? '' : (entry.payload.target.level === '' ? '' : Number(entry.payload.target.level || 0)),
-    getNotificationTargetOrgLabel_(entry.payload.target.orgCode),
-    getNotificationDescendantModeLabel_(entry.payload.target.descendantMode),
-    entry.payload.trainingStatus || '',
-    formatNotificationPersonnelStatusLog_(entry.payload),
-    entry.payload.template.subject || '',
-    Number(entry.recipientCount || 0),
-    Number(entry.sentCount || 0),
-    Number(entry.skippedCount || 0)
-  ]);
-  SpreadsheetApp.flush();
+const MENTION_NOTIFICATION_LOG_HEADERS = ['時間戳記', '操作者', '課程名稱', '範本類型', '寄送方式',
+  '篩選條件', '收件人數/組數', '成功發送數', '失敗數'];
+const DASHBOARD_NOTIFICATION_LOG_HEADERS = ['時間戳記', '操作者信箱', '課程名稱', '範本類型', '寄送方式',
+  '組織類型', '層級', '組別代碼', '包含下層', '狀態篩選', '人員狀態篩選', '主旨', '收件人數', '成功數', '略過數'];
+
+// Keep this append-only layout compatible with both Apps Script projects.
+function prepareCourseNotificationLog_(spreadsheet, name, preferred) {
+  const sheet = spreadsheet.getSheetByName(name) || spreadsheet.insertSheet(name);
+  const rowCount = sheet.getLastRow?.();
+  let headers = preferred;
+  if (rowCount > 0) {
+    const stored = sheet.getLastColumn
+      ? sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0]
+      : sheet.getDataRange().getDisplayValues()[0];
+    headers = stored.map((value) => String(value || '').trim());
+    const supported = [MENTION_NOTIFICATION_LOG_HEADERS, DASHBOARD_NOTIFICATION_LOG_HEADERS]
+      .some((known) => known.every((header, index) => headers[index] === header));
+    if (!supported) throw new Error('無法辨識通知紀錄表頭。');
+  }
+
+  const additions = ['課程ID', '失敗數', '略過數'].filter((header) => !headers.includes(header));
+  const extended = headers.concat(additions);
+  if (rowCount === 0) sheet.appendRow(extended);
+  else if (additions.length && sheet.getRange) {
+    sheet.getRange(1, headers.length + 1, 1, additions.length).setValues([additions]);
+  }
+  return { sheet, headers: extended };
+}
+
+function appendCourseNotificationRecord_(log, values) {
+  log.sheet.appendRow(log.headers.map((header) => {
+    const value = values[header] ?? '';
+    return typeof value === 'string' && value.startsWith('=') ? "'" + value : value;
+  }));
+  SpreadsheetApp.flush?.();
+}
+
+function getDashboardNotificationLog_() {
+  return prepareCourseNotificationLog_(
+    getTrainingSpreadsheet_(), DASHBOARD_CONFIG.notificationLogSheetName, DASHBOARD_NOTIFICATION_LOG_HEADERS
+  );
+}
+
+function appendNotificationLog_(entry, log) {
+  const payload = entry.payload;
+  const target = payload.target;
+  const personnelStatus = formatNotificationPersonnelStatusLog_(payload);
+  try {
+    appendCourseNotificationRecord_(log, {
+      時間戳記: Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy/MM/dd HH:mm:ss'),
+      操作者: entry.operatorEmail || '',
+      操作者信箱: entry.operatorEmail || '',
+      課程ID: entry.courseId || DASHBOARD_LEGACY_COURSE_ID,
+      課程名稱: entry.courseTitle || '',
+      範本類型: getNotificationTemplateLabel_(payload.templateType),
+      寄送方式: getNotificationDeliveryModeLabel_(payload.deliveryMode),
+      組織類型: target.orgType || '',
+      層級: isCaseStaffVirtualTarget_(target.orgCode) || target.level === '' ? '' : Number(target.level || 0),
+      組別代碼: getNotificationTargetOrgLabel_(target.orgCode),
+      包含下層: getNotificationDescendantModeLabel_(target.descendantMode),
+      狀態篩選: payload.trainingStatus || '',
+      篩選條件: personnelStatus,
+      人員狀態篩選: personnelStatus,
+      主旨: payload.template.subject || '',
+      '收件人數/組數': Number(entry.recipientCount || 0),
+      收件人數: Number(entry.recipientCount || 0),
+      成功發送數: Number(entry.sentCount || 0),
+      成功數: Number(entry.sentCount || 0),
+      略過數: Number(entry.skippedCount || 0),
+      失敗數: Number(entry.failureCount || 0)
+    });
+    return {};
+  } catch (error) {
+    console.error('寫入通知紀錄失敗:', error);
+    return { notificationLogError: error.message || String(error) };
+  }
 }
 
 function formatNotificationPersonnelStatusLog_(payload) {
@@ -2798,23 +3025,6 @@ function getRequiredSheet_(spreadsheet, sheetName) {
 
 function getOptionalSheet_(spreadsheet, sheetName) {
   return spreadsheet.getSheetByName(sheetName);
-}
-
-function getOrCreateSheetWithHeaders_(spreadsheet, sheetName, headers) {
-  let sheet = spreadsheet.getSheetByName(sheetName);
-  if (!sheet) {
-    sheet = spreadsheet.insertSheet(sheetName);
-  }
-  if (sheet.getLastRow() === 0) {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-  } else {
-    const currentHeaders = sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0];
-    const isSame = headers.every((header, index) => String(currentHeaders[index] || '').trim() === String(header || '').trim());
-    if (!isSame) {
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-    }
-  }
-  return sheet;
 }
 
 function buildAssignmentTypeMap_(assignments) {

@@ -54,7 +54,7 @@
           <svg class="w-4 h-4 mr-1.5 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a1.99 1.99 0 002.22 0L21 8m-18 8h18a2 2 0 002-2V6a2 2 0 00-2-2H3a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
           </svg>
-          📨 寄送時數匯入檔
+          📨 寄送舊課時數匯入檔
         </button>
         <a href="<?= webAppUrl ?>" target="_top" class="text-xs sm:text-sm text-slate-600 hover:text-indigo-600 px-3 py-1.5 rounded-md hover:bg-slate-100 transition">
           回到上課首頁
@@ -115,6 +115,11 @@
                 </select>
                 <p class="text-[11px] text-slate-400 mt-1" id="delivery-mode-hint">預設為個人化單獨發送，確保主管資訊獨立。</p>
               </div>
+            </div>
+
+            <div id="mention-course-field" class="hidden">
+              <label for="mention-course-id" class="block text-xs font-semibold text-slate-700 mb-1.5">課程</label>
+              <select id="mention-course-id" class="w-full rounded-lg shadow-sm focus:border-indigo-500 focus:ring-indigo-500 text-sm py-2 px-3 bg-white border border-slate-300"></select>
             </div>
 
             <!-- 修課截止日期與多重排除設定 -->
@@ -252,7 +257,7 @@
       <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
         <div class="flex items-center space-x-2">
           <span class="w-2.5 h-2.5 rounded-full bg-indigo-600"></span>
-          <h3 class="text-base font-bold text-slate-900">時數匯入檔寄送預覽</h3>
+          <h3 class="text-base font-bold text-slate-900">舊課時數匯入檔寄送預覽</h3>
           <span class="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-medium">唯讀預覽</span>
         </div>
       </div>
@@ -396,6 +401,9 @@
     // 全域變數
     let gInitialData = null;
     let gCurrentPreviewData = null;
+    let gCourseRequestId = 0;
+    let gPreviewRequestId = 0;
+    let gCourseLoading = false;
 
     // 工具函式：HTML 特殊字元跳脫防護
     function escapeHtml_(text) {
@@ -521,6 +529,7 @@
         senderName,
         subject,
         htmlBody,
+        courseId: gInitialData?.courseId,
         courseUrl
       };
     }
@@ -621,7 +630,8 @@
     }
 
     // 初始化頁面資料
-    function initPage() {
+    function initPage(courseId) {
+      const requestId = ++gCourseRequestId;
       if (typeof google === 'undefined' || !google.script || !google.script.run) {
         console.warn('非 GAS 執行環境，套用本地模擬預設資料');
         gInitialData = {
@@ -663,11 +673,14 @@
         return;
       }
 
+      gCourseLoading = true;
       google.script.run
         .withSuccessHandler(function(res) {
+          if (requestId !== gCourseRequestId) return;
+          gCourseLoading = false;
           if (res && res.success) {
             gInitialData = res;
-            applyInitialData(res);
+            applyInitialData(res, Boolean(courseId));
           } else {
             const isAuthError = res && res.message && res.message.includes('權限不足');
             Swal.fire({
@@ -680,13 +693,22 @@
           }
         })
         .withFailureHandler(function(err) {
+          if (requestId !== gCourseRequestId) return;
+          gCourseLoading = false;
           Swal.fire('系統錯誤', err && err.message ? err.message : String(err), 'error');
         })
-        .getMentionInitialData();
+        .getMentionInitialData(courseId ? { courseId } : {});
     }
 
     // 套用初始資料
-    function applyInitialData(data) {
+    function applyInitialData(data, preserveOptions) {
+      const picker = document.getElementById('mention-course-id');
+      if (picker && Array.isArray(data.courses) && data.courses.length) {
+        picker.innerHTML = data.courses.map(({ courseId, title }) =>
+          '<option value="' + escapeHtml(courseId) + '">' + escapeHtml(title) + '</option>').join('');
+        picker.value = data.courseId;
+        document.getElementById('mention-course-field')?.classList.remove('hidden');
+      }
       if (data.viewerEmail) {
         const badge = document.getElementById('viewer-email-badge');
         const display = document.getElementById('viewer-email-display');
@@ -696,16 +718,16 @@
       if (data.courseTitle) {
         document.getElementById('header-course-title').textContent = data.courseTitle;
       }
-      if (data.defaultDeadlineDate) {
+      if (!preserveOptions && data.defaultDeadlineDate) {
         const dateInput = document.getElementById('mention-deadline-date');
         dateInput.value = data.defaultDeadlineDate;
         updateDeadlineDatePreview(data.defaultDeadlineDate);
       }
-      if (data.defaultSenderName) {
+      if (!preserveOptions && data.defaultSenderName) {
         const senderInput = document.getElementById('mention-sender-name');
         if (senderInput) senderInput.value = data.defaultSenderName;
       }
-      if (data.excludeDefaults) {
+      if (!preserveOptions && data.excludeDefaults) {
         document.getElementById('exclude-parental-leave').checked = data.excludeDefaults.excludeParentalLeave !== false;
         document.getElementById('exclude-outside').checked = data.excludeDefaults.excludeOutsideLocation !== false;
         document.getElementById('exclude-ethics-committee').checked = data.excludeDefaults.excludeEthicsCommittee !== false;
@@ -823,6 +845,7 @@
         } else {
           statsSummary.textContent = `共掃描 ${totalGroups} 組：目前選取 ${selected} 組進行通知（${skipped} 組全數完課）。`;
         }
+        statsSummary.textContent += mentionNoticeScopeText(gCurrentPreviewData);
       }
     }
 
@@ -943,6 +966,11 @@
             : `共掃描 ${res.totalGroups || 0} 組：${res.activeGroupsCount || 0} 組尚有同仁未完課，${res.skippedGroupsCount || 0} 組全數完課。`;
         }
 
+        statsSummary.textContent += mentionNoticeScopeText(res);
+        const send = document.getElementById('btn-modal-confirm-send');
+        if (send && typeof res.unsendableCount === 'number') {
+          send.disabled = isLeadership ? !res.recipientCount : !res.activeGroupsCount;
+        }
         modal.classList.remove('hidden');
       } catch (renderError) {
         console.error('渲染預覽視窗發生未預期錯誤:', renderError);
@@ -972,9 +1000,24 @@
       document.getElementById('preview-body').innerHTML = group.htmlBody || '';
     }
 
+    function mentionCourseIsReady() {
+      const selected = document.getElementById('mention-course-id')?.value;
+      return !gCourseLoading && (!selected || selected === gInitialData?.courseId);
+    }
+
+    function mentionNoticeScopeText(result) {
+      return typeof result.unsendableCount === 'number'
+        ? ' 本課應通知名單中，' + result.unsendableCount + ' 人未列為本次主收件人。' : '';
+    }
+
     // 發送通知
     function sendNotification() {
       const payload = getFormPayload();
+      if (!mentionCourseIsReady() || (payload.courseId && gCurrentPreviewData?.courseId !== payload.courseId)) {
+        Swal.fire('請重新預覽', '請先預覽所選課程的通知。', 'warning');
+        return;
+      }
+      const courseRequestId = gCourseRequestId;
 
       if (payload.templateType === 'org_group_reminder' || payload.templateType === 'org_group_initial') {
         const selectedGroupCodes = getSelectedGroupCodes();
@@ -987,7 +1030,9 @@
 
       Swal.fire({
         title: '確認正式發送？',
-        text: '信件將直接寄送至未完成同仁或長官信箱（若有設定影子信箱亦將同步寄送）。',
+        text: gInitialData?.shadowAllowed === false
+          ? '信件將直接寄送至預覽的公務信箱。'
+          : '信件將直接寄送至預覽的信箱（若有設定影子信箱亦將同步寄送）。',
         icon: 'warning',
         showCancelButton: true,
         confirmButtonColor: '#4f46e5',
@@ -995,7 +1040,7 @@
         confirmButtonText: '確定發送',
         cancelButtonText: '取消'
       }).then(function(result) {
-        if (!result.isConfirmed) return;
+        if (!result.isConfirmed || courseRequestId !== gCourseRequestId) return;
 
         Swal.fire({
           title: '信件發送中...',
@@ -1016,9 +1061,13 @@
 
         google.script.run
           .withSuccessHandler(function(res) {
+            if (courseRequestId !== gCourseRequestId) return;
             if (res && res.success && (res.sentCount > 0 || res.sentGroupsCount > 0)) {
               const countText = res.sentCount ? `${res.sentCount} 封` : `${res.sentGroupsCount} 個組別`;
-              Swal.fire('發送成功！', `已成功發送通知（共 ${countText}）。發送紀錄已妥善存檔於試算表「通知紀錄」。`, 'success');
+              const failed = res.failureCount ? `另有 ${res.failureCount} 筆寄送失敗。` : '';
+              Swal.fire(res.failureCount ? '部分寄送成功' : '發送成功！',
+                `已發送通知（共 ${countText}）。` + failed + mentionNoticeScopeText(res),
+                res.failureCount ? 'warning' : 'success');
               document.getElementById('preview-modal').classList.add('hidden');
             } else {
               const errMsg = (res && res.message) || (res && res.failures && res.failures[0] ? `${res.failures[0].orgName || ''} 寄送失敗: ${res.failures[0].error}` : '未能成功發送任何郵件');
@@ -1026,7 +1075,7 @@
             }
           })
           .withFailureHandler(function(err) {
-            Swal.fire('發送失敗', err && err.message ? err.message : String(err), 'error');
+            if (courseRequestId === gCourseRequestId) Swal.fire('發送失敗', err && err.message ? err.message : String(err), 'error');
           })
           .executeMentionNotification(payload);
       });
@@ -1418,6 +1467,13 @@
       const safeKpis = kpis || {};
       const type = reportType || 'full';
 
+      const hasCourseRoster = typeof safeKpis.optionalCompleted === 'number';
+      const rate = safeKpis.completionRate === null ? '無必修對象' : `${formatPercent(safeKpis.completionRate)}%`;
+      const courseRows = hasCourseRoster ? [
+        ['課程 ID', safeMeta.courseId || ''],
+        ['選修完成人數', safeKpis.optionalCompleted]
+      ] : [];
+
       if (type === 'simple') {
         return [
           ['【報表基本資訊】', ''],
@@ -1429,7 +1485,8 @@
           ['待測驗人數', Number(safeKpis.pendingQuiz || 0)],
           ['進行中人數', Number(safeKpis.inProgress || 0)],
           ['未開始人數', Number(safeKpis.notStarted || 0)],
-          ['整體完成率', `${formatPercent(safeKpis.completionRate)}%`]
+          [hasCourseRoster ? '必修完成率' : '整體完成率', rate],
+          ...courseRows
         ];
       }
 
@@ -1469,7 +1526,8 @@
         ['進行中人數', Number(safeKpis.inProgress || 0)],
         ['未開始人數', Number(safeKpis.notStarted || 0)],
         ['近 7 日活躍人數', Number(safeKpis.recentActive || 0)],
-        ['整體完成率', `${formatPercent(safeKpis.completionRate)}%`],
+        [hasCourseRoster ? '必修完成率' : '整體完成率', rate],
+          ...courseRows,
         [],
         ['【各單位完成概況】', '', '', '', ''],
         ['單位名稱', '應訓人數', '已完成人數', '未完成人數', '單位完成率']
@@ -1493,12 +1551,13 @@
     }
 
     // 建置「學員明細清單」工作表 AOA (支援 full 15 欄 / simple 3 欄)
-    function buildLearnerDetailsSheetAoa(learners, reportType) {
+    function buildLearnerDetailsSheetAoa(learners, reportType, publishedCourse) {
       const type = reportType || 'full';
       const list = Array.isArray(learners) ? learners : [];
 
       if (type === 'simple') {
         const headers = ['姓名', '電子郵件', '最終訓練狀態'];
+        if (publishedCourse) headers.push('修課類別');
         const aoa = [headers];
         list.forEach((learner) => {
           const row = [
@@ -1506,6 +1565,7 @@
             learner.email || '',
             learner.statusLabel || (learner.status === 'completed' ? '已完成' : learner.status === 'pending_quiz' ? '待補測' : learner.status === 'in_progress' ? '進行中' : '未開始')
           ];
+          if (publishedCourse) row.push(learner.required ? '必修' : '選修');
           aoa.push(row);
         });
         return aoa;
@@ -1517,6 +1577,7 @@
         '測驗最新分數', '測驗最新結果', '測驗測驗次數', '最終訓練狀態', '最後活動時間'
       ];
 
+      if (publishedCourse) headers.push('修課類別');
       const aoa = [headers];
 
       list.forEach((learner) => {
@@ -1537,6 +1598,7 @@
           learner.statusLabel || (learner.status === 'completed' ? '已完成' : learner.status === 'pending_quiz' ? '待補測' : learner.status === 'in_progress' ? '進行中' : '未開始'),
           learner.lastActivityAt ? (formatExportDateTime(learner.lastActivityAt) || learner.lastActivityAt) : '無紀錄'
         ];
+        if (publishedCourse) row.push(learner.required ? '必修' : '選修');
         aoa.push(row);
       });
 
@@ -1577,16 +1639,17 @@
       const wb = XLSX.utils.book_new();
       const meta = {
         courseTitle: (state && state.courseTitle) || '資訊安全教育訓練',
+        courseId: state?.courseId,
         exportTime: formatExportDateTime(new Date()),
         operatorEmail: (state && (state.viewerEmail || state.operatorEmail)) || '系統管理員'
       };
 
-      const filtersSummaryList = formatFiltersSummary(state ? state.filters : {});
+      const filtersSummaryList = state?.filtersSummary || formatFiltersSummary(state ? state.filters : {});
       const summaryAoa = buildSummarySheetAoa(meta, kpis, unitSummary, filtersSummaryList, type);
       const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
       wsSummary['!cols'] = calculateColWidths(summaryAoa);
 
-      const detailsAoa = buildLearnerDetailsSheetAoa(learners, type);
+      const detailsAoa = buildLearnerDetailsSheetAoa(learners, type, typeof kpis?.optionalCompleted === 'number');
       const wsDetails = XLSX.utils.aoa_to_sheet(detailsAoa);
       wsDetails['!cols'] = calculateColWidths(detailsAoa);
 
@@ -1698,8 +1761,11 @@
 
     // 執行匯出作業
     function executeExportReport(reportType) {
+      if (!mentionCourseIsReady()) return;
+      const requestId = gCourseRequestId;
       const type = reportType || 'full';
       const payload = {
+        courseId: gInitialData?.courseId,
         excludeParentalLeave: document.getElementById('exclude-parental-leave') ? document.getElementById('exclude-parental-leave').checked : true,
         excludeOutsideLocation: document.getElementById('exclude-outside') ? document.getElementById('exclude-outside').checked : true,
         excludeEthicsCommittee: document.getElementById('exclude-ethics-committee') ? document.getElementById('exclude-ethics-committee').checked : true,
@@ -1736,7 +1802,7 @@
         }
 
         const learners = res.learners || [];
-        if (learners.length === 0) {
+        if (learners.length === 0 && !res.publishedCourse) {
           const warnMsg = '目前篩選範圍內無學員資料可供匯出，請調整篩選條件。';
           if (typeof Swal !== 'undefined') {
             Swal.fire('提醒', warnMsg, 'warning');
@@ -1750,6 +1816,8 @@
           const wb = buildExportWorkbook(learners, res.kpis, res.unitSummary, {
             courseTitle: res.courseTitle || (gInitialData && gInitialData.courseTitle),
             viewerEmail: res.viewerEmail || res.operatorEmail || (gInitialData && gInitialData.viewerEmail),
+            courseId: res.courseId,
+            filtersSummary: res.filtersSummary,
             filters: payload
           }, type);
           const filename = generateExportFileName(res.courseTitle || (gInitialData && gInitialData.courseTitle), new Date(), type);
@@ -1843,11 +1911,11 @@
 
       google.script.run
         .withSuccessHandler(function(res) {
-          handleExportSuccess(res);
+          if (requestId === gCourseRequestId) handleExportSuccess(res);
           finalizeButton();
         })
         .withFailureHandler(function(err) {
-          handleExportFailure(err);
+          if (requestId === gCourseRequestId) handleExportFailure(err);
           finalizeButton();
         })
         .getTrainingReportExportData(payload);
@@ -1856,6 +1924,12 @@
     // 事件綁定
     document.addEventListener('DOMContentLoaded', function() {
       initPage();
+      document.getElementById('mention-course-id')?.addEventListener('change', (event) => {
+        ++gPreviewRequestId;
+        gCurrentPreviewData = null;
+        document.getElementById('preview-modal').classList.add('hidden');
+        initPage(event.target.value);
+      });
 
       const bgPlayToggleBtn = document.getElementById('bg-play-toggle-btn');
       if (bgPlayToggleBtn) {
@@ -1871,6 +1945,8 @@
       document.getElementById('btn-reset-template').addEventListener('click', resetTemplateContent);
 
       document.getElementById('btn-preview').addEventListener('click', function() {
+        if (!mentionCourseIsReady()) return;
+        const requestId = ++gPreviewRequestId;
         const payload = getFormPayload();
         if (!payload.subject) {
           Swal.fire('請填寫主旨', '通知信件主旨不得為空。', 'warning');
@@ -1915,9 +1991,11 @@
         }
 
         google.script.run
-          .withSuccessHandler(renderPreview)
+          .withSuccessHandler(function(res) {
+            if (requestId === gPreviewRequestId) renderPreview(res);
+          })
           .withFailureHandler(function(err) {
-            Swal.fire('預覽失敗', err && err.message ? err.message : String(err), 'error');
+            if (requestId === gPreviewRequestId) Swal.fire('預覽失敗', err && err.message ? err.message : String(err), 'error');
           })
           .previewMentionNotification(payload);
       });

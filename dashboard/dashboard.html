@@ -907,6 +907,10 @@
             <div class="meta-label">資料更新時間</div>
             <div id="generated-at" class="meta-value">載入中...</div>
           </div>
+          <div id="dashboard-course-field" class="meta-card hidden">
+            <label for="dashboard-course-id" class="meta-label">課程</label>
+            <select id="dashboard-course-id"></select>
+          </div>
           <div class="hero-actions">
             <button id="refresh-btn" class="ghost-btn">重新整理資料</button>
             <button id="toggle-notification-btn" class="ghost-btn hidden">寄送通知</button>
@@ -1268,6 +1272,10 @@
       viewerEmail: '',
       generatedAt: '',
       courseTitle: '',
+      courseId: '',
+      courseMetrics: null,
+      dashboardRequestId: 0,
+      notificationRequestId: 0,
       dashboardUrl: '',
       requiredWatchSeconds: 3600,
       allLearners: [],
@@ -1304,6 +1312,13 @@
 
     function bindEvents() {
       document.getElementById('refresh-btn').addEventListener('click', loadDashboardData);
+      document.getElementById('dashboard-course-id')?.addEventListener('change', (event) => {
+        state.courseId = event.target.value;
+        state.courseMetrics = null;
+        state.allLearners = [];
+        if (state.notification.enabled) bootstrapNotification();
+        loadDashboardData();
+      });
       document.getElementById('reset-filters-btn').addEventListener('click', resetFilters);
       document.getElementById('export-report-btn').addEventListener('click', exportTrainingReport);
       document.getElementById('toggle-notification-btn').addEventListener('click', toggleNotificationPanel);
@@ -1431,13 +1446,21 @@
         state.viewerEmail = bootstrap.viewerEmail || '';
         state.requiredWatchSeconds = Number(bootstrap.requiredWatchSeconds) || 3600;
         state.courseTitle = bootstrap.courseTitle || '';
+        state.courseId = bootstrap.courseId || '';
+        const picker = document.getElementById('dashboard-course-id');
+        if (picker && Array.isArray(bootstrap.courses) && bootstrap.courses.length) {
+          picker.innerHTML = bootstrap.courses.map(({ courseId, title }) =>
+            '<option value="' + escapeHtml(courseId) + '">' + escapeHtml(title) + '</option>').join('');
+          picker.value = state.courseId;
+          document.getElementById('dashboard-course-field')?.classList.remove('hidden');
+        }
         state.dashboardUrl = bootstrap.dashboardUrl || '';
         state.notification.enabled = Boolean(bootstrap.canSendNotifications);
         document.getElementById('viewer-email').textContent = state.viewerEmail || '未取得帳號';
         document.getElementById('hero-summary').textContent = `${state.courseTitle || '本次訓練'} 的管理視圖，整合觀看達標、測驗通過、最後活動與職務資訊，方便即時掌握整體完成風險。`;
         if (state.notification.enabled) {
           document.getElementById('toggle-notification-btn').classList.remove('hidden');
-          await bootstrapNotification();
+          bootstrapNotification();
         }
         await loadDashboardData();
       } catch (error) {
@@ -1446,41 +1469,57 @@
     }
 
     async function bootstrapNotification() {
-      const response = await callServer('getTrainingNotificationBootstrap');
-      if (!response || !response.success) {
-        throw new Error((response && response.message) || '無法載入通知設定。');
-      }
-      state.notification.orgOptions = Array.isArray(response.orgOptions) ? response.orgOptions : [];
-      state.notification.personnelStatusOptions = Array.isArray(response.personnelStatusOptions) ? response.personnelStatusOptions : [];
-      state.notification.templates = response.templates || {};
-      state.notification.templatesByDeliveryMode = response.templatesByDeliveryMode || {};
-      state.notification.defaultTemplateType = response.defaultTemplateType || 'personalized';
-      state.notification.defaultDeliveryModeByTemplateType = response.defaultDeliveryModeByTemplateType || {};
-      state.notification.placeholdersByTemplateType = response.placeholderTokensByTemplateType || {};
-      state.notification.placeholderTokensByTemplateAndDeliveryMode = response.placeholderTokensByTemplateAndDeliveryMode || {};
-      state.courseTitle = response.courseTitle || state.courseTitle;
-      state.dashboardUrl = response.dashboardUrl || state.dashboardUrl;
-      document.getElementById('notify-template-type').value = state.notification.defaultTemplateType;
-      const deadlineInput = document.getElementById('notify-deadline-date');
-      if (deadlineInput && !deadlineInput.value) {
-        deadlineInput.value = `${new Date().getFullYear()}-08-30`;
-      }
-      populateNotificationTypeOptions();
-      populateNotificationPersonnelStatusOptions();
-      syncNotificationDescendantModeState();
-      applySelectedNotificationTemplate();
+      const requestId = ++state.notificationRequestId;
       resetNotificationPreview();
+      state.notification.ccSelected = [];
+      const previewButton = document.getElementById('preview-notification-btn');
+      previewButton.disabled = true;
+      try {
+        const response = await callServer('getTrainingNotificationBootstrap', { courseId: state.courseId || undefined });
+        if (requestId !== state.notificationRequestId) return;
+        if (!response || !response.success) {
+          throw new Error((response && response.message) || '無法載入通知設定。');
+        }
+        state.notification.orgOptions = Array.isArray(response.orgOptions) ? response.orgOptions : [];
+        state.notification.personnelStatusOptions = Array.isArray(response.personnelStatusOptions) ? response.personnelStatusOptions : [];
+        state.notification.templates = response.templates || {};
+        state.notification.templatesByDeliveryMode = response.templatesByDeliveryMode || {};
+        state.notification.defaultTemplateType = response.defaultTemplateType || 'personalized';
+        state.notification.defaultDeliveryModeByTemplateType = response.defaultDeliveryModeByTemplateType || {};
+        state.notification.placeholdersByTemplateType = response.placeholderTokensByTemplateType || {};
+        state.notification.placeholderTokensByTemplateAndDeliveryMode = response.placeholderTokensByTemplateAndDeliveryMode || {};
+        state.dashboardUrl = response.dashboardUrl || state.dashboardUrl;
+        document.getElementById('notify-template-type').value = state.notification.defaultTemplateType;
+        const deadlineInput = document.getElementById('notify-deadline-date');
+        if (deadlineInput && !deadlineInput.value) {
+          deadlineInput.value = `${new Date().getFullYear()}-08-30`;
+        }
+        populateNotificationTypeOptions();
+        populateNotificationPersonnelStatusOptions();
+        syncNotificationDescendantModeState();
+        applySelectedNotificationTemplate();
+        resetNotificationPreview();
+        previewButton.disabled = false;
+        setNotificationFeedback('');
+      } catch (error) {
+        if (requestId === state.notificationRequestId) setNotificationFeedback(error.message, true);
+      }
     }
 
     async function loadDashboardData() {
+      const requestId = ++state.dashboardRequestId;
       try {
         showLoading();
-        const response = await callServer('getTrainingDashboardData', {});
+        const response = await callServer('getTrainingDashboardData', { courseId: state.courseId || undefined });
+        if (requestId !== state.dashboardRequestId) return;
         if (!response || !response.success) {
           throw new Error((response && response.message) || '無法載入儀表板資料。');
         }
         state.generatedAt = response.generatedAt || '';
         state.courseTitle = response.courseTitle || state.courseTitle;
+        state.requiredWatchSeconds = response.requiredWatchSeconds || state.requiredWatchSeconds;
+        state.courseMetrics = response.publishedCourse ? response : null;
+        document.getElementById('hero-summary').textContent = state.courseTitle;
         state.allLearners = Array.isArray(response.learners) ? response.learners : [];
         document.getElementById('generated-at').textContent = formatDateTime(state.generatedAt) || '無資料';
         populateUnitFilter(state.allLearners);
@@ -1488,7 +1527,9 @@
         populateCcOptions();
         renderDashboard();
       } catch (error) {
-        showError(error && error.message ? error.message : '無法載入儀表板資料。');
+        if (requestId === state.dashboardRequestId) {
+          showError(error && error.message ? error.message : '無法載入儀表板資料。');
+        }
       }
     }
 
@@ -1629,6 +1670,13 @@
         ? filtersSummaryList
         : formatFiltersSummary(filtersSummaryList);
 
+      const hasCourseRoster = typeof safeKpis.optionalCompleted === 'number';
+      const courseRows = hasCourseRoster ? [
+        ['課程 ID', safeMeta.courseId || ''],
+        ['選修完成人數', safeKpis.optionalCompleted]
+      ] : [];
+      const rate = safeKpis.completionRate === null ? '無必修對象' : `${formatPercent(safeKpis.completionRate)}%`;
+
       const aoa = [
         ['【報表基本資訊】', ''],
         ['課程名稱', safeMeta.courseTitle || '未設定課程名稱'],
@@ -1660,7 +1708,8 @@
         ['進行中人數', Number(safeKpis.inProgress || 0)],
         ['未開始人數', Number(safeKpis.notStarted || 0)],
         ['近 7 日活躍人數', Number(safeKpis.recentActive || 0)],
-        ['整體完成率', `${formatPercent(safeKpis.completionRate)}%`],
+        [hasCourseRoster ? '必修完成率' : '整體完成率', rate],
+        ...courseRows,
         [],
         ['【各單位完成概況】', '', '', '', ''],
         ['單位名稱', '應訓人數', '已完成人數', '未完成人數', '單位完成率']
@@ -1683,13 +1732,14 @@
       return aoa;
     }
 
-    function buildLearnerDetailsSheetAoa(learners) {
+    function buildLearnerDetailsSheetAoa(learners, publishedCourse) {
       const headers = [
         '姓名', '電子郵件', '工作地點', '所屬單位', '職務名稱',
         '人員狀態', '觀看進度', '累計觀看秒數', '影片觀看合格', '測驗最佳分數',
         '測驗最新分數', '測驗最新結果', '測驗測驗次數', '最終訓練狀態', '最後活動時間'
       ];
 
+      if (publishedCourse) headers.push('修課類別');
       const aoa = [headers];
       const list = Array.isArray(learners) ? learners : [];
 
@@ -1711,6 +1761,7 @@
           learner.statusLabel || (learner.status === 'completed' ? '已完成' : learner.status === 'pending_quiz' ? '待補測' : learner.status === 'in_progress' ? '進行中' : '未開始'),
           learner.lastActivityAt ? (formatExportDateTime(learner.lastActivityAt) || learner.lastActivityAt) : '無紀錄'
         ];
+        if (publishedCourse) row.push(learner.required ? '必修' : '選修');
         aoa.push(row);
       });
 
@@ -1748,6 +1799,7 @@
       const wb = XLSX.utils.book_new();
       const meta = {
         courseTitle: (state && state.courseTitle) || '資訊安全教育訓練',
+        courseId: state?.courseId,
         exportTime: formatExportDateTime(new Date()),
         operatorEmail: (state && state.viewerEmail) || '系統管理員'
       };
@@ -1757,7 +1809,7 @@
       const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
       wsSummary['!cols'] = calculateColWidths(summaryAoa);
 
-      const detailsAoa = buildLearnerDetailsSheetAoa(learners);
+      const detailsAoa = buildLearnerDetailsSheetAoa(learners, typeof kpis?.optionalCompleted === 'number');
       const wsDetails = XLSX.utils.aoa_to_sheet(detailsAoa);
       wsDetails['!cols'] = calculateColWidths(detailsAoa);
 
@@ -1785,7 +1837,7 @@
       return `教育訓練報告_${cleanTitle}_${timeString}.xlsx`;
     }
 
-    function exportTrainingReport() {
+    async function exportTrainingReport() {
       if (typeof XLSX === 'undefined') {
         const errMsg = '未載入 XLSX 套件，無法建置匯出檔案。';
         if (typeof Swal !== 'undefined') {
@@ -1796,8 +1848,11 @@
         return;
       }
 
-      const learners = applyFilters(state.allLearners);
-      if (!learners || learners.length === 0) {
+      const courseId = state.courseId;
+      const dashboardRequestId = state.dashboardRequestId;
+      let learners = applyFilters(state.allLearners);
+      const courseMetrics = state.courseMetrics;
+      if ((!learners || learners.length === 0) && !courseMetrics) {
         const warnMsg = '目前篩選範圍內無學員資料可供匯出，請調整篩選條件。';
         if (typeof Swal !== 'undefined') {
           Swal.fire('提醒', warnMsg, 'warning');
@@ -1815,9 +1870,21 @@
       }
 
       try {
-        const { kpis, allUnits, units } = computeClientMetrics(learners);
-        const wb = buildExportWorkbook(learners, kpis, allUnits || units, state);
-        const filename = generateExportFileName(state.courseTitle, new Date());
+        let courseTitle = state.courseTitle;
+        let metrics = computeClientMetrics(learners);
+        if (courseMetrics) {
+          const current = await callServer('getTrainingDashboardData', { courseId });
+          if (dashboardRequestId !== state.dashboardRequestId) return;
+          if (!current?.success || !current.publishedCourse || current.courseId !== courseId) {
+            throw new Error(current?.message || '無法取得所選課程的報表資料。');
+          }
+          courseTitle = current.courseTitle;
+          learners = applyFilters(current.learners);
+          metrics = computeClientMetrics(current.learners.filter((learner) => learner.required));
+          metrics.kpis = current.kpis;
+        }
+        const wb = buildExportWorkbook(learners, metrics.kpis, metrics.allUnits, { ...state, courseTitle });
+        const filename = generateExportFileName(courseTitle, new Date());
         XLSX.writeFile(wb, filename);
 
         if (typeof Swal !== 'undefined') {
@@ -1851,7 +1918,7 @@
 
     function renderDashboard() {
       const filteredLearners = applyFilters(state.allLearners);
-      const metrics = computeClientMetrics(filteredLearners);
+      const metrics = state.courseMetrics || computeClientMetrics(filteredLearners);
       renderKpis(metrics.kpis);
       renderRibbon(metrics.kpis);
       renderStatusGrid(metrics.kpis);
@@ -1969,13 +2036,16 @@
     }
 
     function renderKpis(kpis) {
+      const hasCourseRoster = typeof kpis.optionalCompleted === 'number';
+      const rate = kpis.completionRate === null ? '無必修對象' : `${formatPercent(kpis.completionRate)}%`;
       const cards = [
-        { label: '完成率', value: `${formatPercent(kpis.completionRate)}%`, footnote: `已完成 ${kpis.completed} / ${kpis.total || 0} 人` },
+        { label: hasCourseRoster ? '必修完成率' : '完成率', value: rate, footnote: `已完成 ${kpis.completed} / ${kpis.total || 0} 人` },
         { label: '已完成', value: String(kpis.completed), footnote: '觀看達標且曾通過測驗' },
         { label: '待補測', value: String(kpis.pendingQuiz), footnote: '影片已看完，尚未通過測驗' },
         { label: '進行中', value: String(kpis.inProgress), footnote: '已有活動，但尚未完成訓練' },
         { label: '近 7 日活躍', value: String(kpis.recentActive), footnote: '最近 7 天內有觀看或測驗紀錄' }
       ];
+      if (hasCourseRoster) cards.push({ label: '選修完成', value: String(kpis.optionalCompleted), footnote: '已取得這門課的完成認列' });
       const grid = document.getElementById('kpi-grid');
       grid.textContent = '';
       cards.forEach((card) => {
@@ -2144,6 +2214,7 @@
             <div class="name-cell">
               <strong>${escapeHtml(learner.name || '未命名')}</strong>
               <div class="email-line">${escapeHtml(learner.email || '')}</div>
+              ${typeof learner.required === 'boolean' ? `<div class="small muted">${learner.required ? '必修' : '選修'}</div>` : ''}
             </div>
           </td>
           <td>
@@ -2361,6 +2432,7 @@
       const isLayered = templateType === 'case_staff_layered_reminder';
       const deliveryMode = String(document.getElementById('notify-delivery-mode').value || 'individual').trim();
       return {
+        courseId: state.courseId || undefined,
         templateType,
         deliveryMode,
         cc: deliveryMode === 'direct' ? state.notification.ccSelected.slice() : [],
@@ -2566,11 +2638,14 @@
     }
 
     async function handleNotificationPreview() {
+      const requestId = state.notificationRequestId;
+      const payload = buildNotificationPayload();
       try {
-        const payload = buildNotificationPayload();
         setNotificationFeedback('正在產生寄送預覽...');
         document.getElementById('send-notification-btn').disabled = true;
         const response = await callServer('previewTrainingNotification', payload);
+        if (requestId !== state.notificationRequestId ||
+            JSON.stringify(payload) !== JSON.stringify(buildNotificationPayload())) return;
         if (!response || !response.success) {
           throw new Error((response && response.message) || '無法產生寄送預覽。');
         }
@@ -2579,13 +2654,22 @@
         renderNotificationPreview(response);
         document.getElementById('send-notification-btn').disabled = response.recipientCount <= 0;
         const modeText = getNotificationDeliveryModeLabel(response.deliveryMode);
-        setNotificationFeedback(`預覽完成，共 ${response.recipientCount} 位收件人；寄送方式：${modeText}。`);
+        setNotificationFeedback(`預覽完成，共 ${response.recipientCount} 位收件人。寄送方式為${modeText}。` +
+          notificationScopeText(response));
       } catch (error) {
-        setNotificationFeedback(error && error.message ? error.message : '通知預覽失敗。', true);
+        if (requestId === state.notificationRequestId) {
+          setNotificationFeedback(error && error.message ? error.message : '通知預覽失敗。', true);
+        }
       }
     }
 
+    function notificationScopeText(result) {
+      return typeof result.unsendableCount === 'number'
+        ? ` 本課應通知名單中，${result.unsendableCount} 人未列為本次主收件人。` : '';
+    }
+
     async function handleNotificationSend() {
+      const requestId = state.notificationRequestId;
       try {
         const payload = buildNotificationPayload();
         const payloadJson = JSON.stringify(payload);
@@ -2596,6 +2680,7 @@
         setNotificationFeedback('正在寄送通知...');
         document.getElementById('send-notification-btn').disabled = true;
         const response = await callServer('sendTrainingNotification', payload);
+        if (requestId !== state.notificationRequestId) return;
         if (!response || !response.success) {
           throw new Error((response && response.message) || '通知寄送失敗。');
         }
@@ -2604,10 +2689,12 @@
         const message = `寄送完成：${templateText} / ${modeText}，成功 ${response.sentCount} 封，略過 ${response.skippedCount} 位，失敗 ${response.failureCount || 0} 封。`;
         const hasFailure = (response.failureCount || 0) > 0;
         const detail = hasFailure && response.failureMessage ? `\n失敗原因：${response.failureMessage}` : '';
-        setNotificationFeedback(message + detail, hasFailure);
+        setNotificationFeedback(message + detail + notificationScopeText(response), hasFailure);
         await loadDashboardData();
       } catch (error) {
-        setNotificationFeedback(error && error.message ? error.message : '通知寄送失敗。', true);
+        if (requestId === state.notificationRequestId) {
+          setNotificationFeedback(error && error.message ? error.message : '通知寄送失敗。', true);
+        }
       }
     }
 

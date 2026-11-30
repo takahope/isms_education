@@ -3535,6 +3535,109 @@ function getLatestTimestampString_(left, right) {
 /**
  * 建立通知所需的資料上下文
  */
+function resolveMentionReportingCourse_(payload) {
+  const legacyId = LEGACY_LEARNER_COURSE.courseId;
+  const courseId = payload?.courseId ?? legacyId;
+  const spreadsheet = typeof SpreadsheetApp === 'undefined'
+    ? null : SpreadsheetApp.getActiveSpreadsheet?.();
+  const published = spreadsheet ? readPublishedCourses_(spreadsheet) : new Map();
+  const course = published.get(courseId);
+  if (!course && courseId !== legacyId) throw new Error('找不到已發布的課程。');
+  const courses = Array.from(published.values(), ({ metadata }) => ({
+    courseId: metadata.courseId, title: metadata.title
+  }));
+  if (!published.has(legacyId)) courses.unshift({
+    courseId: legacyId, title: LEGACY_LEARNER_COURSE.title
+  });
+  return { courseId, course, courses, spreadsheet };
+}
+
+function buildMentionCourseContext_(payload) {
+  const selection = resolveMentionReportingCourse_(payload);
+  const { course, courseId, spreadsheet } = selection;
+  const context = buildMentionContext_({ skipLegacyLearning: Boolean(course) });
+  if (!course) return { ...context, ...selection, courseId };
+  const states = readCourseLearningStates_(spreadsheet, course);
+  const required = new Set(course.requiredEmails.map(normalizeEmail_));
+  const people = new Map(context.learners.map((learner) => [learner.email, learner]));
+  const reportEmails = new Set(required);
+  states.forEach((state, email) => {
+    if (state.status === 'completed') reportEmails.add(email);
+  });
+  const requiredWatchSeconds = course.metadata.watchMinutes * 60;
+  const learners = Array.from(reportEmails, (email) => {
+    const learner = people.get(email);
+    const state = states.get(email);
+    const watchedSecondsCount = state?.watchedSeconds || 0;
+    const attempts = state?.attempts || [];
+    const latest = attempts.reduce((previous, attempt) =>
+      compareDashboardTimestamps_(attempt.date, previous?.date) >= 0 ? attempt : previous, null);
+    let lastActivityAt = latest?.date || '';
+    state?.progressByVideo?.forEach((progress) => {
+      lastActivityAt = getLatestTimestampString_(lastActivityAt, progress.updatedAt);
+    });
+    const status = state?.status === 'completed' ? 'completed'
+      : state?.status === 'assessment_pending' ? 'pending_quiz'
+      : watchedSecondsCount || attempts.length ? 'in_progress' : 'not_started';
+    return {
+      ...learner, email, name: learner?.name || email, hasPersonnel: Boolean(learner),
+      required: required.has(email), status,
+      statusLabel: { completed: '已完成', pending_quiz: '待通過評量', in_progress: '進行中', not_started: '未開始' }[status],
+      watchedSecondsCount, watchedPercent: Math.min(100, Math.round(watchedSecondsCount / requiredWatchSeconds * 100)),
+      watchCompleted: watchedSecondsCount >= requiredWatchSeconds, hasPassed: status === 'completed',
+      bestScore: attempts.reduce((max, attempt) => Math.max(max, attempt.score), 0),
+      latestScore: latest?.score ?? null, latestResult: latest ? (latest.passed ? '通過' : '未通過') : '',
+      attemptCount: attempts.length, lastActivityAt
+    };
+  });
+  return { ...context, ...selection, learners, personnel: people, courseId,
+    courseTitle: course.metadata.title, requiredWatchSeconds };
+}
+
+function mentionCourseUrl_(context, fallbackUrl) {
+  const base = resolveBaseCourseUrl_(fallbackUrl);
+  return base === '#' || context.courseId === LEGACY_LEARNER_COURSE.courseId
+    ? base : base + '?courseId=' + encodeURIComponent(context.courseId);
+}
+
+function buildMentionCourseTemplate_(templateType, deliveryMode) {
+  const initial = templateType !== 'org_group_reminder' && templateType !== 'leadership_reminder';
+  const group = templateType.startsWith('org_group_');
+  const greeting = group ? '{{組別名稱}} 各位同仁 您好：'
+    : deliveryMode === 'individual' ? '{{姓名}} 長官/主管 您好：' : '長官、主管們好：';
+  return {
+    subject: (initial ? '【開課通知】' : '【修課提醒】') + (group ? '{{組別名稱}} - ' : '') + '{{課程名稱}}',
+    htmlBody: '<p>' + greeting + '</p><p>請於 {{修課期限}} 前完成「<strong>{{課程名稱}}</strong>」。' +
+      '應觀看 {{應觀看分鐘數}} 分鐘，評量 {{及格分數}} 分以上為及格。</p>' +
+      (templateType === 'org_group_reminder' ? '{{未完成清單}}' : '') +
+      '<p><a href="{{上課網址}}">前往上課</a></p>' +
+      buildNotificationLoginReminderHtml_() + buildNotificationAutoReplyFooterHtml_()
+  };
+}
+
+function fillMentionCourseRules_(htmlBody, course) {
+  if (!course) return htmlBody;
+  return htmlBody.replace(/\{\{應觀看分鐘數\}\}/g, String(course.metadata.watchMinutes))
+    .replace(/\{\{及格分數\}\}/g, String(course.metadata.passingScore));
+}
+
+function buildMentionNotificationContext_(payload) {
+  const context = buildMentionCourseContext_(payload);
+  if (!context.course) return context;
+  const initial = ['org_group_initial', 'leadership_announcement', 'leadership_announcement_summary'].includes(payload.templateType);
+  context.requiredTargets = context.learners.filter((learner) => learner.required && (initial || learner.status !== 'completed'));
+  context.learners = context.requiredTargets.filter((learner) => learner.hasPersonnel);
+  context.shadowAllowed = context.courseId === LEGACY_LEARNER_COURSE.courseId;
+  return context;
+}
+
+function mentionNotificationScope_(context, recipients) {
+  if (!context.course) return { courseId: context.courseId };
+  const addressed = new Set(recipients.map((recipient) => normalizeEmail_(recipient.email)));
+  const unsendableCount = context.requiredTargets.filter((learner) => !addressed.has(learner.email)).length;
+  return { courseId: context.courseId, unsendableCount };
+}
+
 function buildMentionContext_(options) {
   const opts = options || {};
   if (opts.context) return opts.context;
@@ -3595,11 +3698,13 @@ function buildMentionContext_(options) {
     const oSheet = getSheetSafe(MENTION_CONFIG.orgSheetName);
     if (oSheet && oSheet.getLastRow() >= 1) orgRows = oSheet.getDataRange().getDisplayValues();
 
-    const qSheet = getSheetSafe(MENTION_CONFIG.quizRecordSheetName);
-    if (qSheet && qSheet.getLastRow() >= 1) trainingRows = qSheet.getDataRange().getDisplayValues();
+    if (!opts.skipLegacyLearning) {
+      const qSheet = getSheetSafe(MENTION_CONFIG.quizRecordSheetName);
+      if (qSheet && qSheet.getLastRow() >= 1) trainingRows = qSheet.getDataRange().getDisplayValues();
 
-    const prSheet = getSheetSafe(MENTION_CONFIG.progressSheetName);
-    if (prSheet && prSheet.getLastRow() >= 1) progressRows = prSheet.getDataRange().getDisplayValues();
+      const prSheet = getSheetSafe(MENTION_CONFIG.progressSheetName);
+      if (prSheet && prSheet.getLastRow() >= 1) progressRows = prSheet.getDataRange().getDisplayValues();
+    }
   }
 
   const orgNodes = [];
@@ -3866,7 +3971,7 @@ function selectMentionRecipients_(context, payload) {
     }
 
     seenEmails.add(email);
-    const hasShadow = resolveMentionShadowEmails_(learner.email).length > 0;
+    const hasShadow = context.shadowAllowed !== false && resolveMentionShadowEmails_(learner.email).length > 0;
     recipients.push({
       email: learner.email,
       name: learner.name,
@@ -3984,7 +4089,9 @@ function selectMentionOrgGroupRecipients_(context, payload) {
     const leads = resolveOrgGroupLeadRecipients_(orgCode, context, group.allMembers);
     let finalLeads = leads || [];
     finalLeads = finalLeads.filter(lead => {
-      const leadLearner = (context.learners || []).find(l => normalizeEmail_(l.email) === normalizeEmail_(lead.email));
+      const email = normalizeEmail_(lead.email);
+      const leadLearner = context.personnel?.get(email)
+        || (context.learners || []).find((learner) => normalizeEmail_(learner.email) === email);
       if (leadLearner && typeof isTranslationCenterPersonnel_ === 'function' && isTranslationCenterPersonnel_(leadLearner, context)) return false;
       if (payload && payload.excludeVendor) {
         if (leadLearner && typeof isVendorPersonnel_ === 'function' && isVendorPersonnel_(leadLearner, context)) return false;
@@ -4010,11 +4117,11 @@ function selectMentionOrgGroupRecipients_(context, payload) {
 
     group.toMembers = (group.toMembers || []).map((m) => ({
       ...m,
-      hasShadow: resolveMentionShadowEmails_(m.email).length > 0
+      hasShadow: context.shadowAllowed !== false && resolveMentionShadowEmails_(m.email).length > 0
     }));
     group.ccMembers = (group.ccMembers || []).map((lead) => ({
       ...lead,
-      hasShadow: resolveMentionShadowEmails_(lead.email).length > 0
+      hasShadow: context.shadowAllowed !== false && resolveMentionShadowEmails_(lead.email).length > 0
     }));
 
     if (group.toMembers.length === 0) {
@@ -4036,7 +4143,7 @@ function selectMentionOrgGroupRecipients_(context, payload) {
 /**
  * 取得通知頁面初始資料
  */
-function getMentionInitialData() {
+function getMentionInitialData(payload) {
   try {
     const viewerEmail = getCurrentUserEmail();
     if (!canAccessMention_(viewerEmail)) {
@@ -4046,21 +4153,28 @@ function getMentionInitialData() {
       };
     }
 
-    const context = buildMentionContext_();
+    const selection = resolveMentionReportingCourse_(payload);
+    const context = buildMentionContext_({ skipLegacyLearning: Boolean(selection.course) });
     const currentYear = new Date().getFullYear();
     const defaultDeadlineDate = `${currentYear}-08-30`;
-    const courseTitle = context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
+    const courseTitle = selection.course?.metadata.title || context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
     const defaultSenderName = resolveDefaultMentionSenderName_(viewerEmail, context);
 
     return {
       success: true,
       viewerEmail,
       defaultSenderName,
+      courseId: selection.courseId,
+      courses: selection.courses,
+      shadowAllowed: selection.courseId === LEGACY_LEARNER_COURSE.courseId,
       courseTitle,
       defaultDeadlineDate,
       allowBackgroundPlay: isBackgroundPlayAllowed_(),
-      courseUrl: resolveBaseCourseUrl_(''),
-      templates: {
+      courseUrl: mentionCourseUrl_(selection, ''),
+      templates: selection.course ? Object.fromEntries([
+        'leadership_announcement', 'leadership_announcement_summary', 'leadership_reminder',
+        'org_group_initial', 'org_group_reminder'
+      ].map((type) => [type, buildMentionCourseTemplate_(type)])) : {
         leadership_announcement: buildLeadershipAnnouncementNotificationTemplate_(courseTitle),
         leadership_announcement_summary: buildLeadershipAnnouncementSummaryTemplate_(courseTitle),
         leadership_reminder: buildLeadershipReminderGenericTemplate_(courseTitle),
@@ -4174,129 +4288,133 @@ function previewMentionNotification(payload) {
     }
 
     const p = payload || {};
-    const templateType = p.templateType;
-    const context = buildMentionContext_();
-    const courseTitle = context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
-    const deadlineDate = p.deadlineDate || `${new Date().getFullYear()}-08-30`;
-    const deadlineText = formatChineseDeadlineDate_(deadlineDate);
-    const courseUrl = resolveBaseCourseUrl_(p.courseUrl);
-    const senderName = (p.senderName && String(p.senderName).trim())
-      ? String(p.senderName).trim()
-      : resolveDefaultMentionSenderName_(viewerEmail, context);
-
-    if (['leadership_reminder', 'leadership_announcement', 'leadership_announcement_summary'].includes(templateType)) {
-      const selection = selectMentionRecipients_(context, p);
-      const firstRecipient = selection.recipients[0] || {
-        name: '長官主管',
-        email: 'leader@biobank.org.tw',
-        assignmentOrgName: '院長室',
-        assignmentTitle: '主管',
-        statusLabel: '未完成'
-      };
-
-      const isAnnouncement = templateType === 'leadership_announcement' || templateType === 'leadership_announcement_summary';
-      const defaultDelivery = isAnnouncement ? 'direct' : 'individual';
-      const deliveryMode = p.deliveryMode || defaultDelivery;
-
-      let defaultTpl;
-      if (templateType === 'leadership_announcement') {
-        defaultTpl = buildLeadershipAnnouncementNotificationTemplate_(courseTitle, deliveryMode === 'individual');
-      } else if (templateType === 'leadership_announcement_summary') {
-        defaultTpl = buildLeadershipAnnouncementSummaryTemplate_(courseTitle, deliveryMode === 'individual');
-      } else {
-        defaultTpl = deliveryMode === 'individual'
-          ? buildLeadershipReminderIndividualTemplate_(courseTitle)
-          : buildLeadershipReminderGenericTemplate_(courseTitle);
-      }
-
-      const sampleSubject = (p.subject || defaultTpl.subject)
-        .replace(/\{\{課程名稱\}\}/g, courseTitle)
-        .replace(/\{\{修課期限\}\}/g, deadlineText);
-
-      let bodyTemplate = p.htmlBody || defaultTpl.htmlBody;
-      if (deliveryMode === 'individual' && isAnnouncement) {
-        bodyTemplate = bodyTemplate.replace(/<p>長官、主管們好：<\/p>/g, '<p>{{姓名}} 長官/主管 您好：</p>');
-      }
-
-      const sampleHtmlBody = bodyTemplate
-        .replace(/\{\{姓名\}\}/g, escapeHtml_(firstRecipient.name))
-        .replace(/\{\{信箱\}\}/g, escapeHtml_(firstRecipient.email))
-        .replace(/\{\{單位\}\}/g, escapeHtml_(firstRecipient.assignmentOrgName || ''))
-        .replace(/\{\{職稱\}\}/g, escapeHtml_(firstRecipient.assignmentTitle || ''))
-        .replace(/\{\{課程名稱\}\}/g, escapeHtml_(courseTitle))
-        .replace(/\{\{修課期限\}\}/g, escapeHtml_(deadlineText))
-        .replace(/\{\{訓練狀態\}\}/g, escapeHtml_(firstRecipient.statusLabel || (firstRecipient.status === 'completed' ? '已完成' : '未完成')))
-        .replace(/\{\{上課網址\}\}/g, courseUrl || '#');
-
-      return {
-        success: true,
-        mode: 'preview',
-        templateType,
-        courseTitle,
-        senderName,
-        recipientCount: selection.recipients.length,
-        skippedCount: selection.skipped.length,
-        recipients: selection.recipients,
-        skipped: selection.skipped,
-        sampleSubject,
-        sampleHtmlBody
-      };
-    }
-
-    if (['org_group_reminder', 'org_group_initial'].includes(templateType)) {
-      const selection = selectMentionOrgGroupRecipients_(context, p);
-      const defaultTpl = templateType === 'org_group_initial'
-        ? buildOrgGroupInitialTemplate_(courseTitle)
-        : buildOrgGroupReminderTemplate_(courseTitle);
-
-      const groups = selection.groups.map((group) => {
-        const incompleteListHtml = templateType === 'org_group_reminder'
-          ? buildOrgGroupIncompleteListHtml_(group.toMembers)
-          : '';
-        const groupSubject = (p.subject || defaultTpl.subject)
-          .replace(/\{\{課程名稱\}\}/g, courseTitle)
-          .replace(/\{\{組別名稱\}\}/g, group.orgName)
-          .replace(/\{\{修課期限\}\}/g, deadlineText);
-
-        const groupHtmlBody = (p.htmlBody || defaultTpl.htmlBody)
-          .replace(/\{\{組別名稱\}\}/g, escapeHtml_(group.orgName))
-          .replace(/\{\{課程名稱\}\}/g, escapeHtml_(courseTitle))
-          .replace(/\{\{修課期限\}\}/g, escapeHtml_(deadlineText))
-          .replace(/\{\{上課網址\}\}/g, courseUrl || '#')
-          .replace(/\{\{未完成清單\}\}/g, incompleteListHtml)
-          .replace(/\{\{未完成同仁清單\}\}/g, incompleteListHtml)
-          .replace(/\{\{未完成名單表格\}\}/g, incompleteListHtml);
-
-        return {
-          ...group,
-          subject: groupSubject,
-          htmlBody: groupHtmlBody
-        };
-      });
-
-      return {
-        success: true,
-        mode: 'preview',
-        templateType,
-        courseTitle,
-        senderName,
-        totalGroups: groups.length + selection.skippedGroups.length,
-        activeGroupsCount: groups.length,
-        skippedGroupsCount: selection.skippedGroups.length,
-        groups,
-        skippedGroups: selection.skippedGroups,
-        skippedLearners: selection.skippedLearners
-      };
-    }
-
-    throw new Error('不支援的範本類型: ' + templateType);
+    return buildMentionNotificationPreview_(p, viewerEmail, buildMentionNotificationContext_(p));
   } catch (error) {
     console.error('通知預覽失敗:', error);
+    return { success: false, message: error?.message || String(error) };
+  }
+}
+
+function buildMentionNotificationPreview_(p, viewerEmail, context) {
+  const templateType = p.templateType;
+  const courseTitle = context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
+  const deadlineDate = p.deadlineDate || `${new Date().getFullYear()}-08-30`;
+  const deadlineText = formatChineseDeadlineDate_(deadlineDate);
+  const courseUrl = mentionCourseUrl_(context, p.courseUrl);
+  const senderName = (p.senderName && String(p.senderName).trim())
+    ? String(p.senderName).trim()
+    : resolveDefaultMentionSenderName_(viewerEmail, context);
+
+  if (['leadership_reminder', 'leadership_announcement', 'leadership_announcement_summary'].includes(templateType)) {
+    const selection = selectMentionRecipients_(context, p);
+    const firstRecipient = selection.recipients[0] || {
+      name: '長官主管',
+      email: 'leader@biobank.org.tw',
+      assignmentOrgName: '院長室',
+      assignmentTitle: '主管',
+      statusLabel: '未完成'
+    };
+
+    const isAnnouncement = templateType === 'leadership_announcement' || templateType === 'leadership_announcement_summary';
+    const defaultDelivery = isAnnouncement ? 'direct' : 'individual';
+    const deliveryMode = p.deliveryMode || defaultDelivery;
+
+    let defaultTpl;
+    if (context.course) {
+      defaultTpl = buildMentionCourseTemplate_(templateType, deliveryMode);
+    } else if (templateType === 'leadership_announcement') {
+      defaultTpl = buildLeadershipAnnouncementNotificationTemplate_(courseTitle, deliveryMode === 'individual');
+    } else if (templateType === 'leadership_announcement_summary') {
+      defaultTpl = buildLeadershipAnnouncementSummaryTemplate_(courseTitle, deliveryMode === 'individual');
+    } else {
+      defaultTpl = deliveryMode === 'individual'
+        ? buildLeadershipReminderIndividualTemplate_(courseTitle)
+        : buildLeadershipReminderGenericTemplate_(courseTitle);
+    }
+
+    const sampleSubject = (p.subject || defaultTpl.subject)
+      .replace(/\{\{課程名稱\}\}/g, courseTitle)
+      .replace(/\{\{修課期限\}\}/g, deadlineText);
+
+    let bodyTemplate = fillMentionCourseRules_(p.htmlBody || defaultTpl.htmlBody, context.course);
+    if (deliveryMode === 'individual' && isAnnouncement) {
+      bodyTemplate = bodyTemplate.replace(/<p>長官、主管們好：<\/p>/g, '<p>{{姓名}} 長官/主管 您好：</p>');
+    }
+
+    const sampleHtmlBody = bodyTemplate
+      .replace(/\{\{姓名\}\}/g, escapeHtml_(firstRecipient.name))
+      .replace(/\{\{信箱\}\}/g, escapeHtml_(firstRecipient.email))
+      .replace(/\{\{單位\}\}/g, escapeHtml_(firstRecipient.assignmentOrgName || ''))
+      .replace(/\{\{職稱\}\}/g, escapeHtml_(firstRecipient.assignmentTitle || ''))
+      .replace(/\{\{課程名稱\}\}/g, escapeHtml_(courseTitle))
+      .replace(/\{\{修課期限\}\}/g, escapeHtml_(deadlineText))
+      .replace(/\{\{訓練狀態\}\}/g, escapeHtml_(firstRecipient.statusLabel || (firstRecipient.status === 'completed' ? '已完成' : '未完成')))
+      .replace(/\{\{上課網址\}\}/g, courseUrl || '#');
+
     return {
-      success: false,
-      message: error && error.message ? error.message : String(error)
+      success: true,
+      mode: 'preview',
+      ...mentionNotificationScope_(context, selection.recipients),
+      templateType,
+      courseTitle,
+      senderName,
+      recipientCount: selection.recipients.length,
+      skippedCount: selection.skipped.length,
+      recipients: selection.recipients,
+      skipped: selection.skipped,
+      sampleSubject,
+      sampleHtmlBody
     };
   }
+
+  if (['org_group_reminder', 'org_group_initial'].includes(templateType)) {
+    const selection = selectMentionOrgGroupRecipients_(context, p);
+    const defaultTpl = context.course ? buildMentionCourseTemplate_(templateType) : templateType === 'org_group_initial'
+      ? buildOrgGroupInitialTemplate_(courseTitle)
+      : buildOrgGroupReminderTemplate_(courseTitle);
+
+    const groups = selection.groups.map((group) => {
+      const incompleteListHtml = templateType === 'org_group_reminder'
+        ? buildOrgGroupIncompleteListHtml_(group.toMembers)
+        : '';
+      const groupSubject = (p.subject || defaultTpl.subject)
+        .replace(/\{\{課程名稱\}\}/g, courseTitle)
+        .replace(/\{\{組別名稱\}\}/g, group.orgName)
+        .replace(/\{\{修課期限\}\}/g, deadlineText);
+
+      const groupHtmlBody = (fillMentionCourseRules_(p.htmlBody || defaultTpl.htmlBody, context.course))
+        .replace(/\{\{組別名稱\}\}/g, escapeHtml_(group.orgName))
+        .replace(/\{\{課程名稱\}\}/g, escapeHtml_(courseTitle))
+        .replace(/\{\{修課期限\}\}/g, escapeHtml_(deadlineText))
+        .replace(/\{\{上課網址\}\}/g, courseUrl || '#')
+        .replace(/\{\{未完成清單\}\}/g, incompleteListHtml)
+        .replace(/\{\{未完成同仁清單\}\}/g, incompleteListHtml)
+        .replace(/\{\{未完成名單表格\}\}/g, incompleteListHtml);
+
+      return {
+        ...group,
+        subject: groupSubject,
+        htmlBody: groupHtmlBody
+      };
+    });
+
+    return {
+      success: true,
+      mode: 'preview',
+      templateType,
+      courseTitle,
+      ...mentionNotificationScope_(context, groups.flatMap((group) => group.toMembers)),
+      senderName,
+      totalGroups: groups.length + selection.skippedGroups.length,
+      activeGroupsCount: groups.length,
+      skippedGroupsCount: selection.skippedGroups.length,
+      groups,
+      skippedGroups: selection.skippedGroups,
+      skippedLearners: selection.skippedLearners
+    };
+  }
+
+  throw new Error('不支援的範本類型: ' + templateType);
 }
 
 /**
@@ -4314,26 +4432,33 @@ function executeMentionNotification(payload) {
 
     const p = payload || {};
     const templateType = p.templateType;
-    const context = buildMentionContext_();
+    const context = buildMentionNotificationContext_(p);
     const courseTitle = context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
     const deadlineDate = p.deadlineDate || `${new Date().getFullYear()}-08-30`;
     const deadlineText = formatChineseDeadlineDate_(deadlineDate);
-    const courseUrl = resolveBaseCourseUrl_(p.courseUrl);
+    const courseUrl = mentionCourseUrl_(context, p.courseUrl);
     const senderName = (p.senderName && String(p.senderName).trim())
       ? String(p.senderName).trim()
       : resolveDefaultMentionSenderName_(viewerEmail, context);
 
+    const capabilityTitle = context.course ? LEGACY_LEARNER_COURSE.title : courseTitle;
     const failures = [];
     let sentCount = 0;
 
     if (['leadership_reminder', 'leadership_announcement', 'leadership_announcement_summary'].includes(templateType)) {
       const selection = selectMentionRecipients_(context, p);
+      const scope = mentionNotificationScope_(context, selection.recipients);
+      if (context.course && !selection.recipients.length) {
+        return { success: false, ...scope, message: '目前沒有符合條件的收件人。' };
+      }
       const isAnnouncement = templateType === 'leadership_announcement' || templateType === 'leadership_announcement_summary';
       const defaultDelivery = isAnnouncement ? 'direct' : 'individual';
       const deliveryMode = p.deliveryMode || defaultDelivery;
 
       let defaultTpl;
-      if (templateType === 'leadership_announcement') {
+      if (context.course) {
+        defaultTpl = buildMentionCourseTemplate_(templateType, deliveryMode);
+      } else if (templateType === 'leadership_announcement') {
         defaultTpl = buildLeadershipAnnouncementNotificationTemplate_(courseTitle, deliveryMode === 'individual');
       } else if (templateType === 'leadership_announcement_summary') {
         defaultTpl = buildLeadershipAnnouncementSummaryTemplate_(courseTitle, deliveryMode === 'individual');
@@ -4343,13 +4468,14 @@ function executeMentionNotification(payload) {
           : buildLeadershipReminderGenericTemplate_(courseTitle);
       }
 
+      const notificationLog = getMentionNotificationLog_();
       if (deliveryMode === 'individual') {
         selection.recipients.forEach((recipient) => {
           const subject = (p.subject || defaultTpl.subject)
             .replace(/\{\{課程名稱\}\}/g, courseTitle)
             .replace(/\{\{修課期限\}\}/g, deadlineText);
 
-          let templateBody = p.htmlBody || defaultTpl.htmlBody;
+          let templateBody = fillMentionCourseRules_(p.htmlBody || defaultTpl.htmlBody, context.course);
           if (isAnnouncement) {
             templateBody = templateBody.replace(/<p>長官、主管們好：<\/p>/g, '<p>{{姓名}} 長官/主管 您好：</p>');
           }
@@ -4364,10 +4490,10 @@ function executeMentionNotification(payload) {
             .replace(/\{\{訓練狀態\}\}/g, escapeHtml_(recipient.statusLabel || '未完成'));
 
           // 1. 公務信箱發送
-          const shadowEmails = resolveMentionShadowEmails_(recipient.email);
+          const shadowEmails = context.shadowAllowed === false ? [] : resolveMentionShadowEmails_(recipient.email);
           const hasShadow = shadowEmails.length > 0;
           const targetUrl = hasShadow
-            ? buildLearnerCapabilityUrl_(courseUrl, courseTitle, recipient.email)
+            ? buildLearnerCapabilityUrl_(courseUrl, capabilityTitle, recipient.email)
             : (courseUrl || '#');
 
           const officialHtmlBody = baseHtmlBody.replace(/\{\{上課網址\}\}/g, targetUrl);
@@ -4413,7 +4539,7 @@ function executeMentionNotification(payload) {
           .replace(/\{\{課程名稱\}\}/g, courseTitle)
           .replace(/\{\{修課期限\}\}/g, deadlineText);
 
-        const templateBody = p.htmlBody || defaultTpl.htmlBody;
+        const templateBody = fillMentionCourseRules_(p.htmlBody || defaultTpl.htmlBody, context.course);
         const officialHtmlBody = templateBody
           .replace(/\{\{課程名稱\}\}/g, escapeHtml_(courseTitle))
           .replace(/\{\{修課期限\}\}/g, escapeHtml_(deadlineText))
@@ -4445,9 +4571,9 @@ function executeMentionNotification(payload) {
 
         // 針對具影子信箱之長官個別派發專屬免登入連結
         selection.recipients.forEach((recipient) => {
-          const shadowEmails = resolveMentionShadowEmails_(recipient.email);
+          const shadowEmails = context.shadowAllowed === false ? [] : resolveMentionShadowEmails_(recipient.email);
           if (shadowEmails.length > 0) {
-            const capabilityUrl = buildLearnerCapabilityUrl_(courseUrl, courseTitle, recipient.email);
+            const capabilityUrl = buildLearnerCapabilityUrl_(courseUrl, capabilityTitle, recipient.email);
             const noticeBanner = buildShadowForwardingNoticeHtml_(recipient.name);
             const baseTpl = templateBody
               .replace(/\{\{姓名\}\}/g, escapeHtml_(recipient.name))
@@ -4477,20 +4603,24 @@ function executeMentionNotification(payload) {
         });
       }
 
-      appendMentionNotificationLog_({
+      const logStatus = appendMentionNotificationLog_({
         operatorEmail: viewerEmail,
+        courseId: context.courseId,
         courseTitle,
         templateType,
         deliveryMode,
         payload: p,
         recipientCount: selection.recipients.length,
         sentCount,
+        skippedCount: selection.skipped.length,
         failureCount: failures.length
-      });
+      }, notificationLog);
 
       return {
         success: true,
         mode: 'send',
+        ...logStatus,
+        ...scope,
         templateType,
         sentCount,
         failureCount: failures.length,
@@ -4499,7 +4629,7 @@ function executeMentionNotification(payload) {
     }
 
     if (templateType === 'org_group_reminder' || templateType === 'org_group_initial') {
-      const preview = previewMentionNotification(p);
+      const preview = buildMentionNotificationPreview_(p, viewerEmail, context);
       if (!preview.success) throw new Error(preview.message || '群組範本生成失敗');
 
       let targetGroups = preview.groups || [];
@@ -4514,6 +4644,12 @@ function executeMentionNotification(payload) {
         }
       }
 
+      if (context.course && !targetGroups.length) {
+        return { success: false, courseId: context.courseId, unsendableCount: preview.unsendableCount,
+          message: '目前沒有符合條件的組別。' };
+      }
+
+      const notificationLog = getMentionNotificationLog_();
       targetGroups.forEach((group) => {
         // 1. 公務群組信件 (嚴格排除私人 Gmail，避免個資外洩)
         const toEmails = group.toMembers.map((m) => m.email);
@@ -4540,9 +4676,9 @@ function executeMentionNotification(payload) {
         // 2. 影子信箱精準轉派 (專屬 HMAC-SHA256 直達免登入連結)
         // A) 未完課同仁專屬直達轉派
         group.toMembers.forEach((member) => {
-          const shadowEmails = resolveMentionShadowEmails_(member.email);
+          const shadowEmails = context.shadowAllowed === false ? [] : resolveMentionShadowEmails_(member.email);
           if (shadowEmails.length > 0) {
-            const capUrl = buildLearnerCapabilityUrl_(courseUrl, courseTitle, member.email);
+            const capUrl = buildLearnerCapabilityUrl_(courseUrl, capabilityTitle, member.email);
             const noticeBanner = buildShadowForwardingNoticeHtml_(member.name);
             const shadowBody = injectCapabilityUrlIntoHtmlBody_(group.htmlBody, capUrl, noticeBanner);
 
@@ -4565,9 +4701,9 @@ function executeMentionNotification(payload) {
 
         // B) 主管督導專屬轉派 (若組長/副組長亦有影子信箱，無論完課與否皆配發其專屬連結)
         group.ccMembers.forEach((lead) => {
-          const shadowEmails = resolveMentionShadowEmails_(lead.email);
+          const shadowEmails = context.shadowAllowed === false ? [] : resolveMentionShadowEmails_(lead.email);
           if (shadowEmails.length > 0) {
-            const capUrl = buildLearnerCapabilityUrl_(courseUrl, courseTitle, lead.email);
+            const capUrl = buildLearnerCapabilityUrl_(courseUrl, capabilityTitle, lead.email);
             const noticeBanner = buildShadowForwardingNoticeHtml_(lead.name + ' (組長/主管)');
             const shadowBody = injectCapabilityUrlIntoHtmlBody_(group.htmlBody, capUrl, noticeBanner);
 
@@ -4590,21 +4726,26 @@ function executeMentionNotification(payload) {
       });
 
 
-      appendMentionNotificationLog_({
+      const logStatus = appendMentionNotificationLog_({
         operatorEmail: viewerEmail,
-        courseTitle,
+        courseId: context.courseId,
+        courseTitle: preview.courseTitle,
         templateType,
         deliveryMode: 'group',
         payload: p,
-        recipientCount: targetGroups.length,
+        groupCount: targetGroups.length,
+        recipientCount: new Set(targetGroups.flatMap((group) => group.toMembers.map((member) => member.email))).size,
         sentCount,
+        skippedCount: preview.skippedGroupsCount,
         failureCount: failures.length
-      });
+      }, notificationLog);
 
       const isAllFailed = targetGroups.length > 0 && sentCount === 0;
       return {
         success: !isAllFailed,
         mode: 'send',
+        ...logStatus,
+        ...mentionNotificationScope_(context, targetGroups.flatMap((group) => group.toMembers)),
         templateType,
         sentGroupsCount: sentCount,
         failureCount: failures.length,
@@ -4628,26 +4769,54 @@ function executeMentionNotification(payload) {
 /**
  * 寫入通知紀錄至試算表
  */
-function appendMentionNotificationLog_(entry) {
-  try {
-    let ss = null;
-    if (typeof SpreadsheetApp !== 'undefined') {
-      ss = SpreadsheetApp.getActiveSpreadsheet();
-      if (!ss && typeof getMasterSpreadsheet_ === 'function') {
-        ss = getMasterSpreadsheet_();
-      }
-    }
-    if (!ss) return;
+const MENTION_NOTIFICATION_LOG_HEADERS = ['時間戳記', '操作者', '課程名稱', '範本類型', '寄送方式',
+  '篩選條件', '收件人數/組數', '成功發送數', '失敗數'];
+const DASHBOARD_NOTIFICATION_LOG_HEADERS = ['時間戳記', '操作者信箱', '課程名稱', '範本類型', '寄送方式',
+  '組織類型', '層級', '組別代碼', '包含下層', '狀態篩選', '人員狀態篩選', '主旨', '收件人數', '成功數', '略過數'];
 
-    const sheetName = MENTION_CONFIG.notificationLogSheetName;
-    let sheet = ss.getSheetByName(sheetName);
-    if (!sheet) {
-      sheet = ss.insertSheet(sheetName);
-      sheet.appendRow([
-        '時間戳記', '操作者', '課程名稱', '範本類型', '寄送方式',
-        '篩選條件', '收件人數/組數', '成功發送數', '失敗數'
-      ]);
-    }
+// Keep this append-only layout compatible with both Apps Script projects.
+function prepareCourseNotificationLog_(spreadsheet, name, preferred) {
+  const sheet = spreadsheet.getSheetByName(name) || spreadsheet.insertSheet(name);
+  const rowCount = sheet.getLastRow?.();
+  let headers = preferred;
+  if (rowCount > 0) {
+    const stored = sheet.getLastColumn
+      ? sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0]
+      : sheet.getDataRange().getDisplayValues()[0];
+    headers = stored.map((value) => String(value || '').trim());
+    const supported = [MENTION_NOTIFICATION_LOG_HEADERS, DASHBOARD_NOTIFICATION_LOG_HEADERS]
+      .some((known) => known.every((header, index) => headers[index] === header));
+    if (!supported) throw new Error('無法辨識通知紀錄表頭。');
+  }
+
+  const additions = ['課程ID', '失敗數', '略過數'].filter((header) => !headers.includes(header));
+  const extended = headers.concat(additions);
+  if (rowCount === 0) sheet.appendRow(extended);
+  else if (additions.length && sheet.getRange) {
+    sheet.getRange(1, headers.length + 1, 1, additions.length).setValues([additions]);
+  }
+  return { sheet, headers: extended };
+}
+
+function appendCourseNotificationRecord_(log, values) {
+  log.sheet.appendRow(log.headers.map((header) => {
+    const value = values[header] ?? '';
+    return typeof value === 'string' && value.startsWith('=') ? "'" + value : value;
+  }));
+  SpreadsheetApp.flush?.();
+}
+
+function getMentionNotificationLog_() {
+  if (typeof SpreadsheetApp === 'undefined') return null;
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet?.() || getMasterSpreadsheet_();
+  return spreadsheet
+    ? prepareCourseNotificationLog_(spreadsheet, MENTION_CONFIG.notificationLogSheetName, MENTION_NOTIFICATION_LOG_HEADERS)
+    : null;
+}
+
+function appendMentionNotificationLog_(entry, log) {
+  if (!log) return {};
+  try {
 
     const exclusions = [];
     if (entry.payload && entry.payload.excludeParentalLeave) exclusions.push('排除育嬰假');
@@ -4660,23 +4829,29 @@ function appendMentionNotificationLog_(entry) {
       ? Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy/MM/dd HH:mm:ss')
       : new Date().toISOString();
 
-    sheet.appendRow([
-      timestamp,
-      entry.operatorEmail || '',
-      entry.courseTitle || '',
-      entry.templateType || '',
-      entry.deliveryMode || '',
-      filterSummary,
-      Number(entry.recipientCount || 0),
-      Number(entry.sentCount || 0),
-      Number(entry.failureCount || 0)
-    ]);
+    appendCourseNotificationRecord_(log, {
+      時間戳記: timestamp,
+      操作者: entry.operatorEmail || '',
+      操作者信箱: entry.operatorEmail || '',
+      課程ID: entry.courseId || LEGACY_LEARNER_COURSE.courseId,
+      課程名稱: entry.courseTitle || '',
+      範本類型: entry.templateType || '',
+      寄送方式: entry.deliveryMode || '',
+      篩選條件: filterSummary,
+      人員狀態篩選: filterSummary,
+      主旨: entry.payload?.subject || '',
+      '收件人數/組數': Number(entry.groupCount ?? entry.recipientCount ?? 0),
+      收件人數: Number(entry.recipientCount || 0),
+      成功發送數: Number(entry.sentCount || 0),
+      成功數: Number(entry.sentCount || 0),
+      失敗數: Number(entry.failureCount || 0),
+      略過數: Number(entry.skippedCount || 0)
+    });
 
-    if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.flush) {
-      SpreadsheetApp.flush();
-    }
+    return {};
   } catch (err) {
     console.error('寫入通知紀錄失敗:', err);
+    return { notificationLogError: err.message || String(err) };
   }
 }
 
@@ -4861,7 +5036,7 @@ function getTrainingReportExportData(payload) {
     }
 
     const p = payload || {};
-    const context = buildMentionContext_();
+    const context = buildMentionCourseContext_(p);
     const courseTitle = context.courseTitle || MENTION_CONFIG.defaultCourseTitle;
 
     const excludeParentalLeave = p.excludeParentalLeave !== false;
@@ -4870,6 +5045,7 @@ function getTrainingReportExportData(payload) {
     const excludeVendor = p.excludeVendor !== false;
 
     const filteredLearners = (context.learners || []).filter((learner) => {
+      if (context.course) return true;
       if (excludeParentalLeave && String(learner.personnelStatus || '').trim() === '育嬰假') {
         return false;
       }
@@ -4888,7 +5064,8 @@ function getTrainingReportExportData(payload) {
       return true;
     });
 
-    const total = filteredLearners.length;
+    const countedLearners = context.course ? filteredLearners.filter((learner) => learner.required) : filteredLearners;
+    const total = countedLearners.length;
     let completed = 0;
     let pendingQuiz = 0;
     let inProgress = 0;
@@ -4899,7 +5076,7 @@ function getTrainingReportExportData(payload) {
 
     const unitMap = new Map();
 
-    filteredLearners.forEach((learner) => {
+    countedLearners.forEach((learner) => {
       if (learner.status === 'completed') completed += 1;
       else if (learner.status === 'pending_quiz') pendingQuiz += 1;
       else if (learner.status === 'in_progress') inProgress += 1;
@@ -4921,7 +5098,7 @@ function getTrainingReportExportData(payload) {
       if (learner.status === 'completed') u.completed += 1;
     });
 
-    const completionRate = total > 0 ? Math.round((completed / total) * 1000) / 10 : 0;
+    const completionRate = total > 0 ? Math.round((completed / total) * 1000) / 10 : context.course ? null : 0;
     const kpis = {
       total,
       completed,
@@ -4929,7 +5106,8 @@ function getTrainingReportExportData(payload) {
       inProgress,
       notStarted,
       recentActive,
-      completionRate
+      completionRate,
+      ...(context.course ? { optionalCompleted: filteredLearners.length - countedLearners.length } : {})
     };
 
     const unitSummary = Array.from(unitMap.values()).map((u) => {
@@ -4965,13 +5143,15 @@ function getTrainingReportExportData(payload) {
 
     return {
       success: true,
+      courseId: context.courseId,
       courseTitle,
+      ...(context.course ? { publishedCourse: true, requiredWatchSeconds: context.requiredWatchSeconds } : {}),
       viewerEmail,
       operatorEmail: viewerEmail,
       exportTime,
       kpis,
       unitSummary,
-      filtersSummary,
+      filtersSummary: context.course ? [['統計依據', '現行必修名單']] : filtersSummary,
       learners: filteredLearners
     };
   } catch (error) {
@@ -6682,7 +6862,7 @@ function requireCourseAdmin_() {
 }
 
 function readCourseVersions_(sheet) {
-  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  const count = (sheet?.getLastRow?.() || 0) - 1;
   const drafts = new Map();
   const published = new Map();
   if (count < 1) return { drafts, published };
