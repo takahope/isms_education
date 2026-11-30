@@ -14,6 +14,7 @@
     input, textarea, select { display: block; width: 100%; padding: .5rem; border: 1px solid #728791; border-radius: 6px; }
     button { background: #155a64; color: white; border: 0; border-radius: 6px; padding: .55rem .9rem; margin: .25rem .25rem .25rem 0; }
     button:disabled { opacity: .55; }
+    #migration input[type="checkbox"] { display: inline; width: auto; }
     .numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; }
     #message { min-height: 1.5em; }
   </style>
@@ -77,6 +78,26 @@
       <button type="submit">更新必修對象</button>
     </form>
   </section>
+  <section aria-labelledby="migration-heading">
+    <h2 id="migration-heading">舊課遷移</h2>
+    <p id="migration-state"></p>
+    <form id="migration">
+      <label>已核對的其他舊課名稱 <textarea name="aliases" rows="2" placeholder="每行一個舊課名，可留空"></textarea></label>
+      <label>舊課必修信箱 <textarea name="emails" rows="3" placeholder="每行一個信箱"></textarea></label>
+      <button id="preview-migration" type="submit">預覽遷移</button>
+      <div id="migration-preview" hidden>
+        <p id="migration-summary" aria-live="polite"></p>
+        <details>
+          <summary>查看必修名單與待確認列</summary>
+          <ul id="migration-roster"></ul>
+          <ul id="migration-issues"></ul>
+        </details>
+        <label><input type="checkbox" name="confirmRoster"> 已核對上方必修名單</label>
+        <label id="migration-ack" hidden><input type="checkbox" name="acknowledgeIssues"> 已檢查待確認列，同意留在遷移對帳表追蹤</label>
+        <button id="apply-migration" type="button" disabled>確認遷移並發布</button>
+      </div>
+    </form>
+  </section>
 </main>
 <script>
   const form = document.getElementById('course');
@@ -100,6 +121,10 @@
   const publish = document.getElementById('publish');
   const adjust = document.getElementById('adjust-roster');
   const previewRoster = document.getElementById('preview-roster');
+  const migration = document.getElementById('migration');
+  const migrationPreview = document.getElementById('migration-preview');
+  const migrationApply = document.getElementById('apply-migration');
+  let pendingMigration = null;
   let confirmedRoster = null;
   let drafts = [];
   let active = null;
@@ -122,6 +147,10 @@
     apply.disabled = busy || !importPayload;
     publication.querySelectorAll('input, select, button').forEach((control) => { control.disabled = busy; });
     publish.disabled = busy || !active || (!active.publishedRevision && !confirmedRoster);
+    for (const control of migration.elements) control.disabled = busy;
+    migrationApply.disabled = busy || !pendingMigration?.preview.canApply ||
+      !migration.elements.confirmRoster.checked ||
+      (pendingMigration.preview.issues.length > 0 && !migration.elements.acknowledgeIssues.checked);
   }
 
   async function run(action) {
@@ -175,6 +204,11 @@
     drafts.forEach((draft) => draftPicker.add(new Option(draft.title, draft.courseId)));
     draftPicker.value = courseId || '';
     chooseDraft();
+    const migrated = drafts.some((draft) => draft.legacyMigrationHash);
+    migration.hidden = migrated;
+    document.getElementById('migration-state').textContent = migrated
+      ? '舊課遷移已完成。來源列與處理結果可在「舊課遷移對帳」工作表查看。'
+      : '';
   }
 
   form.addEventListener('submit', (event) => {
@@ -314,6 +348,69 @@
       return '必修名單已更新。';
     });
   });
+
+  function resetMigrationPreview() {
+    pendingMigration = null;
+    migrationPreview.hidden = true;
+    migration.elements.confirmRoster.checked = false;
+    migration.elements.acknowledgeIssues.checked = false;
+    updateControls();
+  }
+
+  function renderMigrationItems(id, values) {
+    const list = document.getElementById(id);
+    list.replaceChildren(...values.map((value) => {
+      const item = document.createElement('li');
+      item.textContent = value;
+      return item;
+    }));
+  }
+
+  for (const control of [migration.elements.aliases, migration.elements.emails]) {
+    control.addEventListener('input', resetMigrationPreview);
+  }
+  migration.addEventListener('change', updateControls);
+  migration.addEventListener('submit', (event) => {
+    event.preventDefault();
+    run(async () => {
+      resetMigrationPreview();
+      const lines = (control) => control.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const input = { titleAliases: lines(migration.elements.aliases), requiredEmails: lines(migration.elements.emails) };
+      const preview = await rpc('previewLegacyCourseMigration', input);
+      if (preview.migrationStatus === 'published') {
+        await reload(preview.courseId);
+        return '舊課遷移已完成。';
+      }
+      pendingMigration = { input, preview };
+      const counts = Object.entries(preview.mapped).map(([sheet, count]) => `${sheet} ${count} 筆`).join('、');
+      const { completed, assessmentPending, watching } = preview.cohorts;
+      let text = `可映射：${counts}。已通過 ${completed} 人、僅觀看達標 ${assessmentPending} 人、部分觀看 ${watching} 人。必修 ${preview.roster.length} 人、待確認 ${preview.issues.length} 列。`;
+      if (preview.migrationStatus === 'recovery_required') {
+        text += '目前資料與暫存的遷移不一致，請依對帳表核對。';
+      } else if (preview.migrationStatus === 'staged') {
+        text += '已有相同的暫存資料，可重送確認繼續遷移。';
+      } else if (preview.mapped.題庫 < 10) {
+        text += '舊題庫有效題數不足，請先核對題庫。';
+      }
+      if (!preview.writesPaused) text += '套用前請由部署管理員暫停學習寫入並重新預覽。';
+      document.getElementById('migration-summary').textContent = text;
+      renderMigrationItems('migration-roster', preview.roster.map(({ name, email }) => `${name} ${email}`));
+      renderMigrationItems('migration-issues', preview.issues.map(({ sheet, row, reason }) => `${sheet} 第 ${row} 列，${reason}`));
+      document.getElementById('migration-ack').hidden = !preview.issues.length;
+      migrationPreview.hidden = false;
+    });
+  });
+  migrationApply.addEventListener('click', () => run(async () => {
+    const { input, preview } = pendingMigration;
+    const result = await rpc('applyLegacyCourseMigration', {
+      ...input, previewHash: preview.previewHash,
+      confirmedRoster: migration.elements.confirmRoster.checked,
+      acknowledgedIssues: migration.elements.acknowledgeIssues.checked
+    });
+    await reload(result.courseId);
+    resetMigrationPreview();
+    return result.alreadyApplied ? '這份舊課遷移已完成。' : '舊課已遷移並發布。';
+  }));
 
   run(() => reload());
 </script>

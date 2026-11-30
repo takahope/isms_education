@@ -1406,21 +1406,22 @@ function getCourseCompletionStatus_(userEmail, videoTitle) {
     return buildTrainingStatusSummary_('not_attempted');
   }
 
-  const rows = readCourseAttemptRows_(SpreadsheetApp.getActiveSpreadsheet(),
-    normalizedUserEmail, normalizedVideoTitle);
-  let attemptCount = 0;
-  let latestPassedAt = '';
-  let hasPassed = false;
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const migrated = normalizedVideoTitle === LEGACY_LEARNER_COURSE.title
+    ? getMigratedLegacyCourse_(spreadsheet) : null;
+  const attempts = migrated
+    ? readCourseLearningStates_(spreadsheet, migrated, readCourseLearningData_(spreadsheet, {
+      courseId: LEGACY_LEARNER_COURSE.courseId, email: normalizedUserEmail
+    })).get(normalizedUserEmail)?.attempts || []
+    : readCourseAttemptRows_(spreadsheet, normalizedUserEmail, normalizedVideoTitle).map((row) => ({
+      passed: String(row[5] || '').trim() === '通過',
+      date: String(row[0] || '').trim()
+    }));
+  const attemptCount = attempts.length;
+  const passes = attempts.filter((attempt) => attempt.passed);
+  const latestPassedAt = passes.map((attempt) => attempt.date).filter(Boolean).at(-1) || '';
 
-  rows.forEach((row) => {
-    attemptCount += 1;
-    if (String(row[5] || '').trim() === '通過') {
-      hasPassed = true;
-      latestPassedAt = String(row[0] || '').trim() || latestPassedAt;
-    }
-  });
-
-  if (hasPassed) {
+  if (passes.length) {
     return buildTrainingStatusSummary_('passed', {
       attemptCount,
       latestPassedAt
@@ -1483,6 +1484,10 @@ function isStationOrgCode_(orgCode) {
 }
 
 function getQuizQuestions() {
+  return runLegacyCourseWrite_(loadLegacyQuizQuestions_);
+}
+
+function loadLegacyQuizQuestions_() {
   try {
     ensureSheetHeaders_();
     const questionBank = loadQuestionBank_();
@@ -1512,6 +1517,10 @@ function getQuizQuestions() {
 }
 
 function submitQuizAttempt(payload) {
+  return runLegacyCourseWrite_(() => submitLegacyQuizAttempt_(payload));
+}
+
+function submitLegacyQuizAttempt_(payload) {
   try {
     ensureSheetHeaders_();
     validateQuizPayload_(payload);
@@ -1570,7 +1579,6 @@ function submitQuizAttempt(payload) {
 
 function getTrainingProgress(payload) {
   try {
-    ensureSheetHeaders_();
     if (payload && payload.authContext && payload.authContext.isShadowAuth) {
       try {
         const authUser = resolveAuthenticatedUser_(payload, payload.videoTitle);
@@ -1610,6 +1618,10 @@ function getTrainingProgress(payload) {
 }
 
 function syncTrainingProgress(payload) {
+  return runLegacyCourseWrite_(() => syncLegacyTrainingProgress_(payload));
+}
+
+function syncLegacyTrainingProgress_(payload) {
   try {
     ensureSheetHeaders_();
     if (payload && payload.authContext && payload.authContext.isShadowAuth) {
@@ -1685,6 +1697,10 @@ function syncTrainingProgress(payload) {
 
 // 舊前端相容入口，保留摘要寫入能力。
 function submitTrainingResult(data) {
+  return runLegacyCourseWrite_(() => storeLegacyTrainingResult_(data));
+}
+
+function storeLegacyTrainingResult_(data) {
   try {
     ensureSheetHeaders_();
     let email = String((data && data.userName) || '').trim();
@@ -2135,9 +2151,9 @@ function getSimpleLearnerStatusLabel_(status) {
 /**
  * 從人員主檔與訓練紀錄陣列計算簡易統計資料（不包含任何分數欄位）
  */
-function buildSimpleTrainingStatsFromData_(personnelRows, trainingRows) {
+function buildSimpleTrainingStatsFromData_(personnelRows, trainingRows, courseTitle = '') {
   const quizByEmail = new Map();
-  let defaultCourseTitle = '';
+  let defaultCourseTitle = courseTitle;
 
   if (Array.isArray(trainingRows) && trainingRows.length > 1) {
     for (let i = 1; i < trainingRows.length; i += 1) {
@@ -2246,8 +2262,18 @@ function getSimpleTrainingStats() {
     const personnelSheet = getRequiredSheet_(masterSS, '人員主檔');
     const personnelRows = personnelSheet.getDataRange().getDisplayValues();
 
-    let trainingRows = [];
     const activeSS = SpreadsheetApp.getActiveSpreadsheet();
+    const migrated = getMigratedLegacyCourse_(activeSS);
+    if (migrated) {
+      const { title } = migrated.metadata;
+      const trainingRows = [SHEET_HEADERS.訓練紀錄];
+      readCourseLearningStates_(activeSS, migrated).forEach(({ attempts }, email) => {
+        attempts.forEach(({ passed }) =>
+          trainingRows.push(['', '', email, title, '', passed ? '通過' : '未通過']));
+      });
+      return buildSimpleTrainingStatsFromData_(personnelRows, trainingRows, title);
+    }
+    let trainingRows = [];
     let trainingSheet = activeSS ? activeSS.getSheetByName(QUIZ_CONFIG.trainingRecordSheetName) : null;
     if (!trainingSheet && masterSS) {
       trainingSheet = masterSS.getSheetByName(QUIZ_CONFIG.trainingRecordSheetName);
@@ -6965,28 +6991,36 @@ function updateCourseDraft_(payload, update) {
       updatedBy: actor,
       updatedAt: new Date().toISOString()
     };
-    const rows = [[metadata.courseId, metadata.revision, JSON.stringify(metadata), '']];
-    next.questions.forEach((row) => {
-      rows.push([metadata.courseId, metadata.revision, '', JSON.stringify(row)]);
-    });
     const initialRequired = next.initialRequired ?? current?.initialRequired ?? [];
     const requiredEmails = next.requiredEmails ?? current?.requiredEmails ?? [];
-    const initial = new Set(initialRequired);
-    const required = new Set(requiredEmails);
-    new Set([...initial, ...required]).forEach((email) => {
-      rows.push([metadata.courseId, metadata.revision, '', JSON.stringify({
-        email, initial: initial.has(email), required: required.has(email)
-      })]);
-    });
-    if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
-    const lastRow = sheet.getLastRow();
-    if (!lastRow) rows.unshift(COURSE_DRAFT_HEADERS);
-    sheet.getRange(lastRow + 1, 1, rows.length, COURSE_DRAFT_HEADERS.length).setValues(rows);
-    if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
+    sheet ||= SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
+    appendCourseVersion_(sheet, metadata, next.questions, initialRequired, requiredEmails);
     return describeCourseDraft_({ metadata, questions: next.questions, initialRequired, requiredEmails });
   } finally {
     lock.releaseLock();
   }
+}
+
+function appendCourseVersion_(sheet, metadata, questions, initialRequired, requiredEmails) {
+  const { courseId, revision } = metadata;
+  const rows = [[courseId, revision, JSON.stringify(metadata), '']];
+  questions.forEach((row) => rows.push([courseId, revision, '', JSON.stringify(row)]));
+  const initial = new Set(initialRequired);
+  const required = new Set(requiredEmails);
+  new Set([...initial, ...required]).forEach((email) => {
+    rows.push([courseId, revision, '', JSON.stringify({
+      email, initial: initial.has(email), required: required.has(email)
+    })]);
+  });
+  const lastRow = sheet.getLastRow();
+  if (!lastRow) rows.unshift(COURSE_DRAFT_HEADERS);
+  if (typeof sheet.getMaxRows === 'function') {
+    const maxRows = sheet.getMaxRows();
+    const extra = lastRow + rows.length - maxRows;
+    if (extra > 0) sheet.insertRowsAfter(maxRows, Math.max(100, extra));
+  }
+  sheet.getRange(lastRow + 1, 1, rows.length, COURSE_DRAFT_HEADERS.length).setValues(rows);
+  if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
 }
 
 function saveCourseDraft(payload) {
@@ -7212,20 +7246,42 @@ function requirePublishedCourseLearner_(payload, run, write = false) {
       if (!course) throw new Error('找不到已發布的課程。');
       return run(spreadsheet, course, identity.email);
     };
-    if (!write) return readAndRun();
-    const lock = LockService.getScriptLock();
-    lock.waitLock(10000);
-    try {
-      return readAndRun();
-    } finally {
-      lock.releaseLock();
-    }
+    return write ? withLearningWriteLock_(readAndRun) : readAndRun();
   });
+}
+
+function learningWritesPaused_() {
+  return PropertiesService.getScriptProperties().getProperty('COURSE_LEARNING_WRITES_PAUSED') === 'true';
+}
+
+function withLearningWriteLock_(run) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    if (learningWritesPaused_()) throw new Error('學習資料寫入暫停中，請稍後再試。');
+    return run();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function runLegacyCourseWrite_(run) {
+  return runLearnerCourseRequest_(() => withLearningWriteLock_(() => {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    if (spreadsheet.getSheetByName(LEGACY_MIGRATION_SHEET)?.getLastRow() > 1) {
+      throw new Error('舊課正在切換或已遷移，請重新載入課程入口。');
+    }
+    return run();
+  }));
 }
 
 function readLearningRows_(sheet, width) {
   const count = sheet ? sheet.getLastRow() - 1 : 0;
   return count > 0 ? sheet.getRange(2, 1, count, width).getValues() : [];
+}
+
+function courseAssessmentKey_(courseId, email, attemptId) {
+  return JSON.stringify([courseId, email, attemptId]);
 }
 
 function readCourseLearningData_(spreadsheet, filter = {}) {
@@ -7257,10 +7313,11 @@ function readCourseLearningData_(spreadsheet, filter = {}) {
     const [courseId, email, attemptId, event, raw] = row;
     if (!courseId || !email || !matches(courseId, email)) return;
     if (event === 'started') {
-      assessments.set(attemptId, { courseId, email, rowNumber: index + 2, ...JSON.parse(raw) });
+      assessments.set(courseAssessmentKey_(courseId, email, attemptId),
+        { courseId, email, rowNumber: index + 2, ...JSON.parse(raw) });
     } else if (event === 'submitted') {
       const result = { attemptId, ...JSON.parse(raw) };
-      const attempt = assessments.get(attemptId);
+      const attempt = assessments.get(courseAssessmentKey_(courseId, email, attemptId));
       if (attempt) attempt.result = result;
       learnerState(courseId, email).attempts.push(result);
     }
@@ -7362,7 +7419,7 @@ function mergeCourseWatchRanges_(left, right) {
   };
 }
 
-function writeCourseLearningRows_(spreadsheet, name, headers, rows, rowNumber) {
+function writeCourseLearningRows_(spreadsheet, name, headers, rows, rowNumber, textColumn) {
   const sheet = spreadsheet.getSheetByName(name) || spreadsheet.insertSheet(name);
   const lastRow = sheet.getLastRow();
   if (!lastRow) rows.unshift(headers);
@@ -7370,6 +7427,7 @@ function writeCourseLearningRows_(spreadsheet, name, headers, rows, rowNumber) {
   const end = start + rows.length - 1;
   const maxRows = sheet.getMaxRows();
   if (end > maxRows) sheet.insertRowsAfter(maxRows, Math.max(100, end - maxRows));
+  if (textColumn) sheet.getRange(start, textColumn, rows.length, 1).setNumberFormat('@');
   sheet.getRange(start, 1, rows.length, headers.length).setValues(rows);
   SpreadsheetApp.flush();
 }
@@ -7480,7 +7538,7 @@ function submitLearnerCourseAssessment(payload) {
   return requirePublishedCourseLearner_(payload, (spreadsheet, course, email) => {
     const { courseId, revision } = course.metadata;
     const data = readCourseLearningData_(spreadsheet, { courseId, email });
-    const attempt = data.assessments.get(payload.attemptId);
+    const attempt = data.assessments.get(courseAssessmentKey_(courseId, email, payload.attemptId));
     if (!attempt || attempt.courseId !== courseId || attempt.email !== email) {
       throw new Error('找不到本次評量，請重新取得題目。');
     }
@@ -7509,4 +7567,321 @@ function submitLearnerCourseAssessment(payload) {
     ]]);
     return response(result);
   }, true);
+}
+
+function readLegacyMigrationSource_(spreadsheet, name, requiredColumns) {
+  const sheet = spreadsheet.getSheetByName(name);
+  const count = sheet?.getLastRow();
+  if (!count) return [];
+  const range = sheet.getRange(1, 1, count, sheet.getLastColumn());
+  const raw = range.getValues();
+  const display = range.getDisplayValues();
+  const headers = display[0].map((cell) => cell.trim());
+  const columns = SHEET_HEADERS[name].map((header) => headers.indexOf(header));
+  if (columns.slice(0, requiredColumns).some((column) => column < 0)) {
+    throw new Error('「' + name + '」缺少遷移所需的表頭。');
+  }
+  return display.slice(1).flatMap((cells, offset) => {
+    const values = columns.map((column) => cells[column]?.trim() ?? '');
+    if (!values.some(Boolean)) return [];
+    return [{ row: offset + 2, values, raw: columns.map((column) => raw[offset + 1][column] ?? '') }];
+  });
+}
+
+function requireLegacyMigrationList_(values) {
+  if (!Array.isArray(values) || values.some((value) => typeof value !== 'string')) {
+    throw new Error('請提供已核對的舊課名與必修名單。');
+  }
+  return values;
+}
+
+function countLegacyMigrationKeys_(keys) {
+  const counts = new Map();
+  keys.filter(Boolean).forEach((key) => counts.set(key, (counts.get(key) || 0) + 1));
+  return counts;
+}
+
+function buildLegacyMigrationQuestions_(source, log) {
+  const ids = source.map(({ row, values }) => values[0] || 'ROW-' + row);
+  const counts = countLegacyMigrationKeys_(ids);
+  const rows = source.map(({ row, values }, index) => {
+    const id = ids[index];
+    if (counts.get(id) > 1) {
+      log('題庫', row, '題目 ID 重複。');
+      return [];
+    }
+    const question = [...values];
+    question[0] = id;
+    question[1] = question[1] || '否';
+    question[11] = normalizeAnswerCodes_(question[11]).join(',');
+    return question;
+  });
+  const draft = { metadata: QUIZ_CONFIG, questions: [] };
+  const { summary, questions } = mergeCourseQuestions_(draft, { rows: [SHEET_HEADERS.題庫, ...rows] });
+  const errors = new Map(summary.errors.map(({ row, message }) => [row - 2, message]));
+  if (errors.has(-1)) throw new Error(errors.get(-1));
+  rows.forEach((row, index) => {
+    if (row.length) log('題庫', source[index].row, errors.get(index) || '', { questionId: row[0] });
+  });
+  return { questions, enabled: summary.enabled };
+}
+
+function readLegacyMigrationAttempts_(source, titles, log) {
+  const { trainingRecordSheetName: sheet } = QUIZ_CONFIG;
+  const counts = countLegacyMigrationKeys_(source.map(({ values }) => values[6]));
+  const attempts = [];
+  const batches = new Map();
+  const firstPasses = new Set();
+  source.forEach(({ row, values, raw }) => {
+    const [dateText, , user, title, scoreText, result, batchId, count, threshold] = values;
+    const email = normalizeEmail_(user);
+    const dateMs = parseTrainingImportTaipeiTimestampMs_(raw[0]) || parseTrainingImportTaipeiTimestampMs_(dateText);
+    const score = Number(raw[4]);
+    if (batchId && counts.get(batchId) > 1) return log(sheet, row, '測驗批次 ID 重複。');
+    if (!titles.has(title)) return log(sheet, row, '課程名稱未經核對。');
+    if (!email || !dateMs || !scoreText || !Number.isFinite(score) || score < 0 || score > 100 ||
+        !['通過', '未通過'].includes(result)) {
+      return log(sheet, row, '學員、日期、分數或測驗結果無法辨識。');
+    }
+    const date = new Date(dateMs).toISOString();
+    const passed = result === '通過';
+    const firstPass = passed && !firstPasses.has(email);
+    if (passed) firstPasses.add(email);
+    let attemptId = batchId;
+    if (!batchId || batchId.startsWith('=')) {
+      attemptId = 'legacy:row-' + row;
+      while (counts.has(attemptId)) attemptId = 'legacy:' + attemptId;
+    }
+    const originalThreshold = threshold === '' ? null : Number(threshold);
+    const passingScore = Number.isInteger(originalThreshold) && originalThreshold >= 0 && originalThreshold <= 100
+      ? originalThreshold : QUIZ_CONFIG.passingScore;
+    const summary = { date, score, passed, passingScore, revision: 1 };
+    const attempt = { attemptId, batchId, row, email, summary };
+    attempts.push(attempt);
+    if (batchId) batches.set(batchId, attempt);
+    log(sheet, row, '', { email, title, batchId, attemptId, date, score, result, firstPass, questionCount: count, passingThreshold: threshold });
+  });
+  return { attempts, batches, firstPasses };
+}
+
+function linkLegacyMigrationAnswers_(source, titles, batches, log) {
+  const { answerRecordSheetName: sheet } = QUIZ_CONFIG;
+  const answerKey = (values) => JSON.stringify([values[1], values[5]]);
+  const counts = countLegacyMigrationKeys_(source.map(({ values }) => answerKey(values)));
+  source.forEach(({ row, values }) => {
+    const [, batchId, , user, title, order, questionId] = values;
+    const attempt = batches.get(batchId);
+    if (!attempt) return log(sheet, row, '找不到唯一對應的訓練批次。');
+    if (!titles.has(title) || attempt.email !== normalizeEmail_(user)) {
+      return log(sheet, row, '答題的課名或學員與訓練批次不一致。');
+    }
+    if (!order || !questionId || counts.get(answerKey(values)) > 1) {
+      return log(sheet, row, '題目序號或題目 ID 空白，或同批次題目序號重複。');
+    }
+    log(sheet, row, '', { batchId, trainingRow: attempt.row, order, questionId });
+  });
+}
+
+function readLegacyMigrationProgress_(source, titles, log) {
+  const { progressSheetName: sheet } = QUIZ_CONFIG;
+  const { videoId } = LEGACY_LEARNER_COURSE;
+  const counts = countLegacyMigrationKeys_(source.filter(({ values }) => values[2] === videoId)
+    .map(({ values }) => normalizeEmail_(values[0])));
+  const progress = [];
+  source.forEach(({ row, values, raw }) => {
+    const [user, title, sourceId, ranges, seconds, position, updatedText] = values;
+    const email = normalizeEmail_(user);
+    if (sourceId !== videoId || !titles.has(title)) return log(sheet, row, '課程名稱或影片 ID 未經核對。');
+    if (!email || counts.get(email) > 1) return log(sheet, row, '學員空白或同一學員及影片有多筆進度。');
+
+    const watchedSecondsCount = Number(seconds);
+    const lastPlaybackPosition = Number(position);
+    const updatedAtMs = parseTrainingImportTaipeiTimestampMs_(raw[6]) ||
+      parseTrainingImportTaipeiTimestampMs_(updatedText);
+    if (!Number.isInteger(watchedSecondsCount) || watchedSecondsCount < 0 ||
+        watchedSecondsCount > COURSE_VIDEO_SECONDS || !Number.isFinite(lastPlaybackPosition) ||
+        lastPlaybackPosition < 0 || lastPlaybackPosition > COURSE_VIDEO_SECONDS ||
+        (updatedText && !updatedAtMs)) {
+      return log(sheet, row, '觀看秒數、播放位置或更新時間無法辨識。');
+    }
+    let interval;
+    try {
+      interval = mergeCourseWatchRanges_('', ranges);
+    } catch (_) {
+      return log(sheet, row, '已觀看區間格式不正確。');
+    }
+    if (ranges && interval.watchedSecondsCount !== watchedSecondsCount) {
+      return log(sheet, row, '已觀看區間與原有有效秒數不一致。');
+    }
+    progress.push({ email, watchedRanges: interval.watchedRanges, watchedSecondsCount, lastPlaybackPosition,
+      updatedAt: updatedAtMs ? new Date(updatedAtMs).toISOString() : '' });
+    const needsReview = !ranges && watchedSecondsCount > 0;
+    log(sheet, row, needsReview ? '保留原有有效秒數。缺少觀看區間，續看時須核對是否重疊。' : '',
+      { email, title, videoId, watchedSecondsCount, lastPlaybackPosition });
+  });
+  return progress;
+}
+
+function buildLegacyMigrationPlan_(spreadsheet, payload) {
+  const course = LEGACY_LEARNER_COURSE;
+  const titleAliases = [...new Set(requireLegacyMigrationList_(payload?.titleAliases)
+    .map((title) => title.trim()).filter((title) => title && title !== course.title))].sort();
+  const titles = new Set([course.title, ...titleAliases]);
+  const rosterEmails = [...new Set(requireLegacyMigrationList_(payload?.requiredEmails)
+    .map(normalizeEmail_).filter(Boolean))].sort();
+  const activeRoster = rosterEmails.length ? readCourseRoster_() : [];
+  const rosterByEmail = new Map(activeRoster.map(({ email, name }) => [email, { email, name }]));
+  if (rosterEmails.some((email) => !rosterByEmail.has(email))) {
+    throw new Error('有必修信箱不在目前訓練名冊，請重新核對。');
+  }
+  const roster = rosterEmails.map((email) => rosterByEmail.get(email));
+  const sources = Object.fromEntries(Object.entries({ 題庫: 15, 訓練紀錄: 6, 答題紀錄: 7, 觀看進度: 5 })
+    .map(([name, columns]) => [name, readLegacyMigrationSource_(spreadsheet, name, columns)]));
+  const mappings = [];
+  const issues = [];
+  const mapped = { 題庫: 0, 訓練紀錄: 0, 答題紀錄: 0, 觀看進度: 0 };
+  const log = (sheet, row, reason, details) => {
+    if (reason) issues.push({ sheet, row, reason });
+    if (!reason || details) mapped[sheet] += 1;
+    mappings.push({ sheet, row, reason, details });
+  };
+  const { questions, enabled } = buildLegacyMigrationQuestions_(sources.題庫, log);
+  const { attempts, batches, firstPasses } = readLegacyMigrationAttempts_(sources.訓練紀錄, titles, log);
+  linkLegacyMigrationAnswers_(sources.答題紀錄, titles, batches, log);
+  const progress = readLegacyMigrationProgress_(sources.觀看進度, titles, log);
+  const cohorts = { completed: firstPasses.size, assessmentPending: 0, watching: 0 };
+  progress.filter(({ email }) => !firstPasses.has(email)).forEach(({ watchedSecondsCount }) => {
+    if (watchedSecondsCount >= course.requiredWatchSeconds) cohorts.assessmentPending += 1;
+    else if (watchedSecondsCount > 0) cohorts.watching += 1;
+  });
+  const previewHash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify([course, titleAliases, roster, sources, questions, mappings]), Utilities.Charset.UTF_8)
+    .map((byte) => ((byte + 256) % 256).toString(16).padStart(2, '0')).join('');
+  const preview = { ...course, previewHash, titleAliases, roster, enabled, cohorts, mapped, issues,
+    canApply: enabled >= QUIZ_CONFIG.questionCount };
+  return { preview, questions, attempts, progress, mappings };
+}
+
+const LEGACY_MIGRATION_SHEET = '舊課遷移對帳';
+const LEGACY_MIGRATION_HEADERS = ['課程ID', '來源工作表', '來源列號', '映射結果', '對帳內容'];
+
+function readLegacyMigrationCheckpoint_(spreadsheet) {
+  const sheet = spreadsheet.getSheetByName(LEGACY_MIGRATION_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return '';
+  const [[courseId, , , status, summary]] = sheet.getRange(2, 1, 1, LEGACY_MIGRATION_HEADERS.length).getValues();
+  if (courseId !== LEGACY_LEARNER_COURSE.courseId || status !== '遷移預覽') {
+    throw new Error('舊課遷移對帳表的進度紀錄不符，請先核對。');
+  }
+  const hash = JSON.parse(summary).legacyMigrationHash;
+  if (!hash) throw new Error('舊課遷移對帳表缺少進度紀錄，請先核對。');
+  return hash;
+}
+
+function getMigratedLegacyCourse_(spreadsheet) {
+  if (!spreadsheet || !spreadsheet.getSheetByName(LEGACY_MIGRATION_SHEET)) return null;
+  const published = readPublishedCourses_(spreadsheet).get(LEGACY_LEARNER_COURSE.courseId);
+  return published?.metadata.legacyMigrationHash ? published : null;
+}
+
+function previewLegacyCourseMigration(payload) {
+  requireCourseAdmin_();
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const { courseId } = LEGACY_LEARNER_COURSE;
+  if (getMigratedLegacyCourse_(spreadsheet)) return { courseId, migrationStatus: 'published' };
+  const { preview } = buildLegacyMigrationPlan_(spreadsheet, payload);
+  const stagedHash = readLegacyMigrationCheckpoint_(spreadsheet);
+  const migrationStatus = !stagedHash ? 'ready' : stagedHash === preview.previewHash ? 'staged' : 'recovery_required';
+  const writesPaused = learningWritesPaused_();
+  return { ...preview, migrationStatus, writesPaused,
+    canApply: preview.canApply && writesPaused && migrationStatus !== 'recovery_required' };
+}
+
+function stageLegacyMigrationRows_(spreadsheet, name, headers, expected, textColumn) {
+  const { courseId } = LEGACY_LEARNER_COURSE;
+  const read = () => {
+    const sheet = spreadsheet.getSheetByName(name);
+    if (sheet?.getLastRow()) {
+      const [actualHeaders] = sheet.getRange(1, 1, 1, headers.length).getDisplayValues();
+      if (headers.some((header, index) => actualHeaders[index] !== header)) {
+        throw new Error('「' + name + '」表頭不符，請先核對。');
+      }
+    }
+    return readLearningRows_(sheet, headers.length).filter((row) => row[0] === courseId);
+  };
+  let staged = read();
+  if (!staged.length && expected.length) {
+    writeCourseLearningRows_(spreadsheet, name, headers, [...expected], undefined, textColumn);
+    staged = read();
+  }
+  if (JSON.stringify(staged) !== JSON.stringify(expected)) {
+    throw new Error('「' + name + '」已有不同的舊課紀錄，請先核對中斷的遷移。');
+  }
+}
+
+function applyLegacyCourseMigration(payload) {
+  const actor = requireCourseAdmin_();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const { courseId, title, videoId, requiredWatchSeconds } = LEGACY_LEARNER_COURSE;
+    const currentSheet = spreadsheet.getSheetByName(COURSE_DRAFT_SHEET);
+    const existing = readCourseDrafts_(currentSheet).get(courseId);
+    if (existing) {
+      if (!existing.metadata.legacyMigrationHash || !existing.metadata.publishedRevision) {
+        throw new Error('此課程 ID 已有其他版本。');
+      }
+      if (existing.metadata.legacyMigrationHash !== payload?.previewHash) {
+        throw new Error('舊課已完成遷移，請查閱對帳表。');
+      }
+      return { courseId, alreadyApplied: true };
+    }
+    const { preview, questions, attempts, progress, mappings } = buildLegacyMigrationPlan_(spreadsheet, payload);
+    if (preview.previewHash !== payload?.previewHash) {
+      throw new Error('來源或名單已變更，請重新預覽。');
+    }
+    const stagedHash = readLegacyMigrationCheckpoint_(spreadsheet);
+    if (stagedHash && stagedHash !== preview.previewHash) {
+      throw new Error('已暫存的遷移與目前預覽不符，請依對帳表核對後再繼續。');
+    }
+    if (!preview.canApply) throw new Error('舊題庫的有效題數不足。');
+    if (payload.confirmedRoster !== true) throw new Error('請確認舊課必修名單。');
+    if (preview.issues.length && payload.acknowledgedIssues !== true) {
+      throw new Error('請確認待確認列的對帳處理方式。');
+    }
+
+    if (!learningWritesPaused_()) throw new Error('請先暫停學習資料寫入，再執行遷移。');
+
+    const revision = 1;
+    const legacyMigrationHash = preview.previewHash;
+    const metadata = {
+      ...normalizeCourseDraft_({
+        title, videoUrl: 'https://youtu.be/' + videoId,
+        watchMinutes: requiredWatchSeconds / 60, questionCount: QUIZ_CONFIG.questionCount,
+        passingScore: QUIZ_CONFIG.passingScore
+      }),
+      courseId, revision, publishedRevision: revision, lastAction: 'legacy_migration',
+      updatedBy: actor, updatedAt: new Date().toISOString(), legacyMigrationHash
+    };
+    const requiredEmails = preview.roster.map(({ email }) => email);
+    const auditSummary = { legacyMigrationHash, titleAliases: preview.titleAliases,
+      mapped: preview.mapped, cohorts: preview.cohorts, issues: preview.issues.length };
+    const auditRows = [[courseId, '', '', '遷移預覽', JSON.stringify(auditSummary)]];
+    mappings.forEach(({ sheet, row, reason, details }) =>
+      auditRows.push([courseId, sheet, row, reason ? '待確認' : '已映射',
+        JSON.stringify(reason ? { reason, ...(details || {}) } : details)]));
+    stageLegacyMigrationRows_(spreadsheet, LEGACY_MIGRATION_SHEET, LEGACY_MIGRATION_HEADERS, auditRows);
+    stageLegacyMigrationRows_(spreadsheet, COURSE_PROGRESS_SHEET, COURSE_PROGRESS_HEADERS,
+      progress.map((row) => encodeCourseProgressRow_(courseId, row.email, videoId, row)));
+    stageLegacyMigrationRows_(spreadsheet, COURSE_ASSESSMENT_SHEET, COURSE_ASSESSMENT_HEADERS,
+      attempts.map(({ attemptId, batchId, row, email, summary }) => [
+        courseId, email, attemptId, 'submitted', JSON.stringify(summary),
+        JSON.stringify({ legacyBatchId: batchId, trainingRow: row })
+      ]), 3);
+    const courseSheet = currentSheet || spreadsheet.insertSheet(COURSE_DRAFT_SHEET);
+    appendCourseVersion_(courseSheet, metadata, questions, requiredEmails, requiredEmails);
+    return { courseId, alreadyApplied: false };
+  } finally {
+    lock.releaseLock();
+  }
 }
