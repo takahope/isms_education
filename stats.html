@@ -68,7 +68,7 @@
     }
   </style>
 </head>
-<body>
+<body data-admin-nav-page="stats">
   <div class="container py-4">
     <!-- Header -->
     <header class="pb-3 mb-4 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-3">
@@ -396,5 +396,6 @@
       setInterval(updateDashboard, 60 * 60 * 1000);
     });
   </script>
+  <?!= include('Admin_Nav_Fab'); ?>
 </body>
 </html>

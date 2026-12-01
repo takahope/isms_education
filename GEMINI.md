@@ -13,7 +13,10 @@
 
 *   `code.js`：根目錄的 GAS 後端；處理 `doGet`、資料存取與寄信工作流程。
 *   `index.html`：根目錄的小寫主頁 HTML；包含影片與測驗介面。
-*   `mention.html`：根目錄的催辦、報表與教育訓練匯入 HTML。
+*   `stats.html`：根目錄的即時課程統計儀表板 HTML（`?page=stats`）。
+*   `mention.html`：根目錄的催辦、報表與教育訓練匯入 HTML（`?page=mention`）。
+*   `course-admin.html`：根目錄的課程管理 HTML（`?page=course-admin`）。
+*   `Admin_Nav_Fab.html`：根目錄共用的管理員快速切換 FAB 局部 HTML（透過 `include('Admin_Nav_Fab')` 掛載於四個頁面）。
 *   `env.js`：環境設定，包含 `ENV.MASTER_SHEET_ID`。
 *   `appsscript.json`：GAS manifest 與 OAuth 範圍。
 *   `example/`：參考與舊版材料，不是部署目標。
@@ -38,7 +41,7 @@
 
 1. 建立或開啟綁定 Google 試算表的 Apps Script 專案。
 2. 將根目錄的 `code.js`、`env.js` 與 `appsscript.json` 同步至 Apps Script 專案；`appsscript.json` 的 OAuth 範圍必須一併保留。
-3. 將根目錄的小寫的 `index.html` 與 `mention.html` 同步為 Apps Script 的 HTML 檔案。`doGet()` 會載入小寫的 `index`，因此不得改成 `Index.html`。
+3. 將根目錄的 `index.html`、`stats.html`、`mention.html`、`course-admin.html`、`Website_Tour_Guide.html` 與 `Admin_Nav_Fab.html` 同步為 Apps Script 的 HTML 檔案。`doGet()` 會載入小寫的 `index`，因此不得改成 `Index.html`；缺少 `Admin_Nav_Fab.html` 會導致 `include('Admin_Nav_Fab')` 載入失敗。
 4. 在 `env.js` 設定 `ENV.MASTER_SHEET_ID`，使其指向可連線的 Google 試算表；該試算表必須包含 `人員主檔`，且 A 欄為 Email、B 欄為顯示名稱。
 5. 點擊「部署」>「新部署」，選擇「網頁應用程式」，設定執行身分與存取權限，並完成要求的 OAuth 授權。
 

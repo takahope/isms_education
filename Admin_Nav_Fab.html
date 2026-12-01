@@ -1,0 +1,401 @@
+<style>
+  .admin-nav-fab,
+  .admin-nav-fab * {
+    box-sizing: border-box;
+    font-family: 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, -apple-system, sans-serif;
+  }
+
+  .admin-nav-fab[hidden],
+  .admin-nav-fab-menu[hidden] {
+    display: none !important;
+  }
+
+  .admin-nav-fab {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 45;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+  }
+
+  .admin-nav-fab-menu {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    min-width: 224px;
+    margin: 0;
+    padding: 0;
+    transform-origin: bottom right;
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+
+  .admin-nav-fab-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    min-height: 44px;
+    margin: 0;
+    padding: 10px 16px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background-color: #ffffff;
+    color: #0f172a;
+    text-decoration: none;
+    line-height: 1.35;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+    cursor: pointer;
+  }
+
+  .admin-nav-fab-item:hover,
+  .admin-nav-fab-item:focus-visible {
+    background-color: #f8fafc;
+    border-color: #0f766e;
+    color: #0f172a;
+    text-decoration: none;
+    outline: 2px solid #0f766e;
+    outline-offset: 2px;
+    transform: translateY(-1px);
+  }
+
+  .admin-nav-fab-item.is-current {
+    background-color: #f0fdfa;
+    border-color: #0f766e;
+  }
+
+  .admin-nav-fab-item-text {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .admin-nav-fab-item-label {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+    line-height: 1.3;
+  }
+
+  .admin-nav-fab-item-desc {
+    font-size: 12px;
+    font-weight: 400;
+    color: #475569;
+    line-height: 1.3;
+  }
+
+  .admin-nav-fab-badge {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border: 1px solid #0f766e;
+    border-radius: 9999px;
+    background-color: #ffffff;
+    color: #0f766e;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .admin-nav-fab-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 9999px;
+    background-color: #0f766e;
+    color: #ffffff;
+    line-height: 1;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+    cursor: pointer;
+    transition: background-color 0.15s ease, transform 0.15s ease;
+  }
+
+  .admin-nav-fab-toggle:hover {
+    background-color: #0d635d;
+    transform: translateY(-1px);
+  }
+
+  .admin-nav-fab-toggle:focus-visible {
+    background-color: #0d635d;
+    outline: 2px solid #0f766e;
+    outline-offset: 3px;
+  }
+
+  .admin-nav-fab-icon {
+    width: 22px;
+    height: 22px;
+    display: block;
+    pointer-events: none;
+  }
+
+  .admin-nav-fab-icon-close {
+    display: none;
+  }
+
+  .admin-nav-fab.is-open .admin-nav-fab-icon-open {
+    display: none;
+  }
+
+  .admin-nav-fab.is-open .admin-nav-fab-icon-close {
+    display: block;
+  }
+
+  @media (max-width: 640px) {
+    .admin-nav-fab {
+      right: 16px;
+      bottom: 16px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .admin-nav-fab-menu,
+    .admin-nav-fab-item,
+    .admin-nav-fab-toggle {
+      transition: none;
+    }
+
+    .admin-nav-fab-item:hover,
+    .admin-nav-fab-item:focus-visible,
+    .admin-nav-fab-toggle:hover {
+      transform: none;
+    }
+  }
+</style>
+
+<div id="admin-nav-fab" class="admin-nav-fab" hidden>
+  <div id="admin-nav-fab-menu" class="admin-nav-fab-menu" role="menu" aria-label="管理員頁面切換選單" hidden></div>
+  <button
+    id="admin-nav-fab-toggle"
+    class="admin-nav-fab-toggle"
+    type="button"
+    aria-expanded="false"
+    aria-controls="admin-nav-fab-menu"
+    aria-label="開啟管理員頁面切換選單"
+    title="管理員頁面切換"
+  >
+    <svg class="admin-nav-fab-icon admin-nav-fab-icon-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+      <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+    </svg>
+    <svg class="admin-nav-fab-icon admin-nav-fab-icon-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <line x1="18" y1="6" x2="6" y2="18"></line>
+      <line x1="6" y1="6" x2="18" y2="18"></line>
+    </svg>
+  </button>
+</div>
+
+<script>
+  (function() {
+    var OPEN_LABEL = '開啟管理員頁面切換選單';
+    var CLOSE_LABEL = '關閉管理員頁面切換選單';
+
+    function isSafeNavigationUrl(rawUrl) {
+      var value = String(rawUrl || '').trim();
+      if (!value) return false;
+      if (value.toLowerCase().indexOf('googleusercontent.com') !== -1) return false;
+      return /^https?:\/\/[^/\s?#]+/i.test(value);
+    }
+
+    function isModifiedClick(event) {
+      return Boolean(
+        event &&
+        (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button === 1)
+      );
+    }
+
+    function initAdminNavFab() {
+      var root = document.getElementById('admin-nav-fab');
+      var menu = document.getElementById('admin-nav-fab-menu');
+      var toggle = document.getElementById('admin-nav-fab-toggle');
+      if (!root || !menu || !toggle) return;
+
+      if (root.dataset && root.dataset.initialized === 'true') {
+        return;
+      }
+      if (root.dataset) {
+        root.dataset.initialized = 'true';
+      }
+      root.setAttribute('data-initialized', 'true');
+
+      if (window.APP_AUTH && window.APP_AUTH.isShadowAuth === true) {
+        return;
+      }
+
+      if (typeof google === 'undefined' || !google || !google.script || !google.script.run) {
+        return;
+      }
+
+      var currentPage = '';
+      if (document.body && typeof document.body.getAttribute === 'function') {
+        currentPage = String(document.body.getAttribute('data-admin-nav-page') || '').trim().toLowerCase();
+      }
+
+      var isExpanded = false;
+
+      function setExpanded(nextExpanded) {
+        isExpanded = Boolean(nextExpanded);
+        menu.hidden = !isExpanded;
+        if (isExpanded) {
+          menu.removeAttribute('hidden');
+        } else {
+          menu.setAttribute('hidden', '');
+        }
+        root.classList.toggle('is-open', isExpanded);
+        toggle.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+        toggle.setAttribute('aria-label', isExpanded ? CLOSE_LABEL : OPEN_LABEL);
+      }
+
+      function hideFab() {
+        setExpanded(false);
+        root.hidden = true;
+        root.setAttribute('hidden', '');
+      }
+
+      function buildNavItemElement(item) {
+        var link = document.createElement('a');
+        var itemPage = String(item.page || item.id || '').trim().toLowerCase();
+        var isCurrent = Boolean(currentPage && itemPage === currentPage);
+
+        link.className = isCurrent ? 'admin-nav-fab-item is-current' : 'admin-nav-fab-item';
+        link.setAttribute('href', item.url);
+        link.setAttribute('target', '_top');
+        link.setAttribute('rel', 'noopener');
+        link.setAttribute('role', 'menuitem');
+        link.setAttribute('data-admin-nav-item', itemPage);
+        if (isCurrent) {
+          link.setAttribute('aria-current', 'page');
+        }
+
+        var textWrap = document.createElement('span');
+        textWrap.className = 'admin-nav-fab-item-text';
+
+        var labelSpan = document.createElement('span');
+        labelSpan.className = 'admin-nav-fab-item-label';
+        labelSpan.textContent = String(item.label || itemPage || '');
+        textWrap.appendChild(labelSpan);
+
+        if (item.description) {
+          var descSpan = document.createElement('span');
+          descSpan.className = 'admin-nav-fab-item-desc';
+          descSpan.textContent = String(item.description);
+          textWrap.appendChild(descSpan);
+        }
+
+        link.appendChild(textWrap);
+
+        if (isCurrent) {
+          var badge = document.createElement('span');
+          badge.className = 'admin-nav-fab-badge';
+          badge.textContent = '目前頁面';
+          link.appendChild(badge);
+        }
+
+        link.addEventListener('click', function(event) {
+          if (isModifiedClick(event)) {
+            return;
+          }
+          if (event && typeof event.preventDefault === 'function') {
+            event.preventDefault();
+          }
+          setExpanded(false);
+          if (window && typeof window.open === 'function') {
+            window.open(item.url, '_top');
+          }
+        });
+
+        return link;
+      }
+
+      function applyConfig(config) {
+        if (!config || config.canAccessAdminNav !== true || !Array.isArray(config.items)) {
+          hideFab();
+          return;
+        }
+
+        var validItems = [];
+        for (var i = 0; i < config.items.length; i += 1) {
+          var item = config.items[i];
+          if (item && isSafeNavigationUrl(item.url)) {
+            validItems.push(item);
+          }
+        }
+
+        if (validItems.length === 0) {
+          hideFab();
+          return;
+        }
+
+        if (typeof menu.replaceChildren === 'function') {
+          menu.replaceChildren();
+        } else {
+          while (menu.firstChild) {
+            menu.removeChild(menu.firstChild);
+          }
+        }
+
+        for (var j = 0; j < validItems.length; j += 1) {
+          menu.appendChild(buildNavItemElement(validItems[j]));
+        }
+
+        setExpanded(false);
+        root.hidden = false;
+        root.removeAttribute('hidden');
+      }
+
+      toggle.addEventListener('click', function(event) {
+        if (event && typeof event.stopPropagation === 'function') {
+          event.stopPropagation();
+        }
+        setExpanded(!isExpanded);
+      });
+
+      document.addEventListener('click', function(event) {
+        if (!isExpanded) return;
+        var target = event ? event.target : null;
+        if (target && typeof root.contains === 'function' && root.contains(target)) {
+          return;
+        }
+        setExpanded(false);
+      });
+
+      document.addEventListener('keydown', function(event) {
+        if (!isExpanded || !event) return;
+        if (event.key === 'Escape' || event.key === 'Esc') {
+          setExpanded(false);
+          if (typeof toggle.focus === 'function') {
+            toggle.focus();
+          }
+        }
+      });
+
+      google.script.run
+        .withSuccessHandler(applyConfig)
+        .withFailureHandler(hideFab)
+        .getAdminNavigationConfig();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initAdminNavFab);
+    } else {
+      initAdminNavFab();
+    }
+  })();
+</script>

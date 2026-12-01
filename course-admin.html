@@ -19,7 +19,7 @@
     #message { min-height: 1.5em; }
   </style>
 </head>
-<body>
+<body data-admin-nav-page="course-admin">
 <main>
   <h1>課程管理</h1>
   <p id="message" role="status" aria-live="polite"></p>
@@ -414,5 +414,6 @@
 
   run(() => reload());
 </script>
+<?!= include('Admin_Nav_Fab'); ?>
 </body>
 </html>

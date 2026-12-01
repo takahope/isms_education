@@ -84,7 +84,8 @@ function doGet(e) {
     } catch (_) {
       return HtmlService.createHtmlOutput('您沒有課程管理權限。').setTitle('課程管理');
     }
-    return HtmlService.createHtmlOutputFromFile('course-admin')
+    return HtmlService.createTemplateFromFile('course-admin')
+      .evaluate()
       .setTitle('課程管理')
       .addMetaTag('viewport', 'width=device-width, initial-scale=1');
   }
@@ -2366,6 +2367,77 @@ function canAccessMention_(viewerEmail) {
     return true;
   }
   return false;
+}
+
+/**
+ * 正規化管理員導覽列使用的 Web App 基礎網址，拒絕沙盒網域與非 http(s) 協定
+ * @param {string} rawUrl - 原始網址
+ * @returns {string} 乾淨的基礎網址，或空字串
+ */
+function normalizeAdminNavBaseUrl_(rawUrl) {
+  const value = String(rawUrl || '').trim();
+  if (!value || value === '#' || value.toLowerCase().includes('googleusercontent.com')) {
+    return '';
+  }
+  if (!/^https?:\/\/[^/\s?#]+/i.test(value)) {
+    return '';
+  }
+  return value.split('?')[0].split('#')[0];
+}
+
+/**
+ * 依據授權狀態與基礎網址建構管理員快速切換 FAB 設定（純函式）
+ * @param {string} viewerEmail - 伺服端真實登入者 Email
+ * @param {string} baseUrl - 伺服端 Web App 基礎網址
+ * @returns {{canAccessAdminNav: boolean, webAppUrl: string, items: Array<Object>}}
+ */
+function buildAdminNavigationConfig_(viewerEmail, baseUrl) {
+  const normalizedEmail = normalizeEmail_(viewerEmail);
+  if (!normalizedEmail || !canAccessMention_(normalizedEmail)) {
+    return { canAccessAdminNav: false, webAppUrl: '', items: [] };
+  }
+  const cleanBaseUrl = normalizeAdminNavBaseUrl_(baseUrl);
+  if (!cleanBaseUrl) {
+    return { canAccessAdminNav: false, webAppUrl: '', items: [] };
+  }
+  return {
+    canAccessAdminNav: true,
+    webAppUrl: cleanBaseUrl,
+    items: [
+      {
+        id: 'stats',
+        page: 'stats',
+        label: '即時統計',
+        description: '簡易課程統計儀表板',
+        url: cleanBaseUrl + '?page=stats'
+      },
+      {
+        id: 'mention',
+        page: 'mention',
+        label: '通知台',
+        description: '未完成通知與報表匯出',
+        url: cleanBaseUrl + '?page=mention'
+      }
+    ]
+  };
+}
+
+/**
+ * 取得管理員快速切換 FAB 導覽設定（Default-Deny）。
+ * 一律以伺服端真實 Google Session 身分透過 DASHBOARD_ALLOWED_EMAILS 驗證，
+ * 不信任前端參數，避免 USER_DEPLOYING 模式或影子免登入連結越權顯示管理入口。
+ *
+ * @returns {{canAccessAdminNav: boolean, webAppUrl: string, items: Array<Object>}}
+ */
+function getAdminNavigationConfig() {
+  try {
+    const viewerEmail = getCurrentUserEmail();
+    const baseUrl = resolveBaseCourseUrl_('');
+    return buildAdminNavigationConfig_(viewerEmail, baseUrl);
+  } catch (error) {
+    console.error('取得管理員導覽設定失敗:', error);
+    return { canAccessAdminNav: false, webAppUrl: '', items: [] };
+  }
 }
 
 /**
