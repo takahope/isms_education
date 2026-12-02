@@ -2440,7 +2440,15 @@ function buildAdminNavigationConfig_(viewerEmail, baseUrl) {
     return { canAccessAdminNav: false, webAppUrl: '', items: [] };
   }
 
-  const items = [];
+  const items = [
+    {
+      id: 'index',
+      page: 'index',
+      label: '教育訓練首頁',
+      description: '學員課程影片與測驗首頁',
+      url: cleanBaseUrl
+    }
+  ];
   if (hasMentionAccess) {
     items.push(
       {

@@ -429,7 +429,7 @@ function mountFabHarness(options = {}) {
 // 1. 後端純函式與 RPC 契約測試
 // ==========================================
 
-test('buildAdminNavigationConfig_ returns stats and mention links without course-admin for DASHBOARD_ALLOWED_EMAILS only', () => {
+test('buildAdminNavigationConfig_ returns index, stats, and mention links without course-admin for DASHBOARD_ALLOWED_EMAILS only', () => {
   const { context } = createGasContext({
     allowedEmails: adminEmail,
     courseAdminEmails: courseAdminEmail
@@ -443,21 +443,23 @@ test('buildAdminNavigationConfig_ returns stats and mention links without course
 
   assert.equal(result.canAccessAdminNav, true);
   assert.equal(result.webAppUrl, syntheticBaseUrl);
-  assert.equal(result.items.length, 2);
+  assert.equal(result.items.length, 3);
   assert.deepEqual(
     result.items.map((item) => ({ id: item.id, page: item.page, url: item.url })),
     [
+      { id: 'index', page: 'index', url: syntheticBaseUrl },
       { id: 'stats', page: 'stats', url: syntheticBaseUrl + '?page=stats' },
       { id: 'mention', page: 'mention', url: syntheticBaseUrl + '?page=mention' }
     ]
   );
-  assert.equal(typeof result.items[0].label, 'string');
-  assert.ok(result.items[0].label.length > 0);
+  assert.equal(result.items[0].label, '教育訓練首頁');
   assert.equal(typeof result.items[1].label, 'string');
   assert.ok(result.items[1].label.length > 0);
+  assert.equal(typeof result.items[2].label, 'string');
+  assert.ok(result.items[2].label.length > 0);
 });
 
-test('buildAdminNavigationConfig_ returns course-admin only for COURSE_ADMIN_EMAILS-only user and all three for dual admin', () => {
+test('buildAdminNavigationConfig_ returns index and course-admin for COURSE_ADMIN_EMAILS-only user and all four for dual admin', () => {
   const { context: courseOnlyCtx } = createGasContext({
     allowedEmails: adminEmail,
     courseAdminEmails: ' ; ' + courseAdminEmail.toUpperCase() + '\nother-course@example.test '
@@ -473,12 +475,14 @@ test('buildAdminNavigationConfig_ returns course-admin only for COURSE_ADMIN_EMA
   assert.deepEqual(
     courseOnlyResult.items.map((item) => ({ id: item.id, page: item.page, url: item.url })),
     [
+      { id: 'index', page: 'index', url: syntheticBaseUrl },
       { id: 'course-admin', page: 'course-admin', url: syntheticBaseUrl + '?page=course-admin' }
     ]
   );
-  assert.equal(courseOnlyResult.items[0].label, '課程管理');
+  assert.equal(courseOnlyResult.items[0].label, '教育訓練首頁');
+  assert.equal(courseOnlyResult.items[1].label, '課程管理');
 
-  // 即使 DASHBOARD_ALLOWED_EMAILS 未設定（真實 GAS 環境），純課程管理員仍只看到課程管理
+  // 即使 DASHBOARD_ALLOWED_EMAILS 未設定（真實 GAS 環境），純課程管理員仍看到首頁與課程管理
   const { context: emptyMentionCtx } = createGasContext({
     allowedEmails: '',
     courseAdminEmails: courseAdminEmail,
@@ -490,10 +494,10 @@ test('buildAdminNavigationConfig_ returns course-admin only for COURSE_ADMIN_EMA
   assert.equal(emptyMentionResult.canAccessAdminNav, true);
   assert.deepEqual(
     emptyMentionResult.items.map((item) => item.page),
-    ['course-admin']
+    ['index', 'course-admin']
   );
 
-  // 同時具備兩個名單權限：依序回傳 stats, mention, course-admin
+  // 同時具備兩個名單權限：依序回傳 index, stats, mention, course-admin
   const { context: dualAdminCtx } = createGasContext({
     allowedEmails: adminEmail,
     courseAdminEmails: adminEmail + ',' + courseAdminEmail
@@ -505,6 +509,7 @@ test('buildAdminNavigationConfig_ returns course-admin only for COURSE_ADMIN_EMA
   assert.deepEqual(
     dualResult.items.map((item) => ({ id: item.id, page: item.page, url: item.url })),
     [
+      { id: 'index', page: 'index', url: syntheticBaseUrl },
       { id: 'stats', page: 'stats', url: syntheticBaseUrl + '?page=stats' },
       { id: 'mention', page: 'mention', url: syntheticBaseUrl + '?page=mention' },
       { id: 'course-admin', page: 'course-admin', url: syntheticBaseUrl + '?page=course-admin' }
@@ -614,7 +619,7 @@ test('getAdminNavigationConfig uses server session identity and fails closed on 
   // 即使嘗試傳入 courseAdminEmail 參數，仍以伺服端真實 Session（僅在 DASHBOARD_ALLOWED_EMAILS）為準
   const okResult = toPlainJson(adminCtx.getAdminNavigationConfig({ viewerEmail: courseAdminEmail }));
   assert.equal(okResult.canAccessAdminNav, true);
-  assert.deepEqual(okResult.items.map((item) => item.page), ['stats', 'mention']);
+  assert.deepEqual(okResult.items.map((item) => item.page), ['index', 'stats', 'mention']);
 
   const { context: courseAdminCtx } = createGasContext({
     viewerEmail: courseAdminEmail,
@@ -624,7 +629,7 @@ test('getAdminNavigationConfig uses server session identity and fails closed on 
   });
   const courseOnlyResult = toPlainJson(courseAdminCtx.getAdminNavigationConfig({ viewerEmail: adminEmail }));
   assert.equal(courseOnlyResult.canAccessAdminNav, true);
-  assert.deepEqual(courseOnlyResult.items.map((item) => item.page), ['course-admin']);
+  assert.deepEqual(courseOnlyResult.items.map((item) => item.page), ['index', 'course-admin']);
 
   const { context: nonAdminCtx } = createGasContext({
     viewerEmail: learnerEmail,
@@ -763,13 +768,20 @@ test('Admin_Nav_Fab displays collapsed FAB for admin, toggles menu, marks curren
   assert.equal(harness.menu.hidden, true);
 });
 
-test('Admin_Nav_Fab renders course-admin entry, marks current page on course-admin, and navigates via _top', () => {
+test('Admin_Nav_Fab renders index and course-admin entries, marks current page, and navigates via _top', () => {
   const indexHarness = mountFabHarness({ currentPage: 'index' });
   indexHarness.fireDomContentLoaded();
   indexHarness.rpcCalls[0].resolve({
     canAccessAdminNav: true,
     webAppUrl: syntheticBaseUrl,
     items: [
+      {
+        id: 'index',
+        page: 'index',
+        label: '教育訓練首頁',
+        description: '學員課程影片與測驗首頁',
+        url: syntheticBaseUrl
+      },
       {
         id: 'course-admin',
         page: 'course-admin',
@@ -782,12 +794,19 @@ test('Admin_Nav_Fab renders course-admin entry, marks current page on course-adm
 
   assert.equal(indexHarness.root.hidden, false);
   const indexLinks = indexHarness.menu.querySelectorAll('a');
-  assert.equal(indexLinks.length, 1);
-  assert.equal(indexLinks[0].getAttribute('data-admin-nav-item'), 'course-admin');
-  assert.equal(indexLinks[0].getAttribute('aria-current'), null);
+  assert.equal(indexLinks.length, 2);
+  assert.equal(indexLinks[0].getAttribute('data-admin-nav-item'), 'index');
+  assert.equal(indexLinks[0].getAttribute('aria-current'), 'page');
+  assert.equal(indexLinks[0].classList.contains('is-current'), true);
+  const indexBadges = indexLinks[0].querySelectorAll('.admin-nav-fab-badge');
+  assert.equal(indexBadges.length, 1);
+  assert.equal(indexBadges[0].textContent, '目前頁面');
+
+  assert.equal(indexLinks[1].getAttribute('data-admin-nav-item'), 'course-admin');
+  assert.equal(indexLinks[1].getAttribute('aria-current'), null);
 
   indexHarness.toggle.dispatchEvent({ type: 'click' });
-  const clickEvt = indexLinks[0].dispatchEvent({ type: 'click', button: 0 });
+  const clickEvt = indexLinks[1].dispatchEvent({ type: 'click', button: 0 });
   assert.equal(clickEvt.defaultPrevented, true);
   assert.equal(indexHarness.menu.hidden, true);
   assert.deepEqual(indexHarness.openCalls, [
@@ -800,6 +819,13 @@ test('Admin_Nav_Fab renders course-admin entry, marks current page on course-adm
     canAccessAdminNav: true,
     webAppUrl: syntheticBaseUrl,
     items: [
+      {
+        id: 'index',
+        page: 'index',
+        label: '教育訓練首頁',
+        description: '學員課程影片與測驗首頁',
+        url: syntheticBaseUrl
+      },
       {
         id: 'stats',
         page: 'stats',
@@ -825,13 +851,24 @@ test('Admin_Nav_Fab renders course-admin entry, marks current page on course-adm
   });
 
   const adminLinks = courseAdminHarness.menu.querySelectorAll('a');
-  assert.equal(adminLinks.length, 3);
-  assert.equal(adminLinks[2].getAttribute('data-admin-nav-item'), 'course-admin');
-  assert.equal(adminLinks[2].getAttribute('aria-current'), 'page');
-  assert.equal(adminLinks[2].classList.contains('is-current'), true);
-  const badges = adminLinks[2].querySelectorAll('.admin-nav-fab-badge');
+  assert.equal(adminLinks.length, 4);
+  assert.equal(adminLinks[0].getAttribute('data-admin-nav-item'), 'index');
+  assert.equal(adminLinks[0].getAttribute('aria-current'), null);
+  assert.equal(adminLinks[3].getAttribute('data-admin-nav-item'), 'course-admin');
+  assert.equal(adminLinks[3].getAttribute('aria-current'), 'page');
+  assert.equal(adminLinks[3].classList.contains('is-current'), true);
+  const badges = adminLinks[3].querySelectorAll('.admin-nav-fab-badge');
   assert.equal(badges.length, 1);
   assert.equal(badges[0].textContent, '目前頁面');
+
+  // 從課程管理頁點擊教育訓練首頁，收合選單並透過 _top 導向基礎網址
+  courseAdminHarness.toggle.dispatchEvent({ type: 'click' });
+  const goHomeEvt = adminLinks[0].dispatchEvent({ type: 'click', button: 0 });
+  assert.equal(goHomeEvt.defaultPrevented, true);
+  assert.equal(courseAdminHarness.menu.hidden, true);
+  assert.deepEqual(courseAdminHarness.openCalls, [
+    { url: syntheticBaseUrl, target: '_top' }
+  ]);
 });
 
 test('Admin_Nav_Fab stays hidden for unauthorized, shadow auth, RPC failure, and unsafe URLs', () => {
