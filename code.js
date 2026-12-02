@@ -75,7 +75,7 @@ const SHEET_HEADERS = {
   觀看進度: ['使用者信箱', '課程名稱', '影片ID', '已觀看區間', '已觀看秒數', '最後播放位置', '最後更新時間', '最後同步來源版本']
 };
 
-// 1. 發佈為 Web App 時的進入點 (支援 ?page=stats 簡易統計頁面, ?page=mention 通知頁面, ?op=...&auth=... 免登入專屬連結)
+// 1. 發佈為 Web App 時的進入點 (支援 ?page=stats 簡易統計頁面, ?page=mention 通知頁面, ?page=course-admin 課程管理頁面, ?op=...&auth=... 免登入專屬連結)
 function doGet(e) {
   const page = e && e.parameter && e.parameter.page ? String(e.parameter.page).trim().toLowerCase() : '';
   if (page === 'course-admin') {
@@ -2371,6 +2371,39 @@ function canAccessMention_(viewerEmail) {
 }
 
 /**
+ * 取得允許存取課程管理之 Email 白名單
+ * 讀取 Script Properties 中的 COURSE_ADMIN_EMAILS
+ * @returns {string[]}
+ */
+function getCourseAdminEmails_() {
+  let raw = '';
+  try {
+    if (typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties) {
+      const props = PropertiesService.getScriptProperties();
+      if (props && props.getProperty) {
+        raw = props.getProperty('COURSE_ADMIN_EMAILS') || '';
+      }
+    }
+  } catch (e) {}
+
+  return String(raw || '')
+    .split(/[,;\s]+/)
+    .map((item) => normalizeEmail_(item))
+    .filter(Boolean);
+}
+
+/**
+ * 檢查使用者是否具備存取課程管理之權限 (白名單制 + 嚴格 Default-Deny)
+ * @param {string} viewerEmail - 使用者 Email
+ * @returns {boolean}
+ */
+function canAccessCourseAdmin_(viewerEmail) {
+  const email = normalizeEmail_(viewerEmail);
+  if (!email) return false;
+  return getCourseAdminEmails_().includes(email);
+}
+
+/**
  * 正規化管理員導覽列使用的 Web App 基礎網址，拒絕沙盒網域與非 http(s) 協定
  * @param {string} rawUrl - 原始網址
  * @returns {string} 乾淨的基礎網址，或空字串
@@ -2394,17 +2427,22 @@ function normalizeAdminNavBaseUrl_(rawUrl) {
  */
 function buildAdminNavigationConfig_(viewerEmail, baseUrl) {
   const normalizedEmail = normalizeEmail_(viewerEmail);
-  if (!normalizedEmail || !canAccessMention_(normalizedEmail)) {
+  if (!normalizedEmail) {
+    return { canAccessAdminNav: false, webAppUrl: '', items: [] };
+  }
+  const hasMentionAccess = canAccessMention_(normalizedEmail);
+  const hasCourseAdminAccess = canAccessCourseAdmin_(normalizedEmail);
+  if (!hasMentionAccess && !hasCourseAdminAccess) {
     return { canAccessAdminNav: false, webAppUrl: '', items: [] };
   }
   const cleanBaseUrl = normalizeAdminNavBaseUrl_(baseUrl);
   if (!cleanBaseUrl) {
     return { canAccessAdminNav: false, webAppUrl: '', items: [] };
   }
-  return {
-    canAccessAdminNav: true,
-    webAppUrl: cleanBaseUrl,
-    items: [
+
+  const items = [];
+  if (hasMentionAccess) {
+    items.push(
       {
         id: 'stats',
         page: 'stats',
@@ -2419,13 +2457,28 @@ function buildAdminNavigationConfig_(viewerEmail, baseUrl) {
         description: '未完成通知與報表匯出',
         url: cleanBaseUrl + '?page=mention'
       }
-    ]
+    );
+  }
+  if (hasCourseAdminAccess) {
+    items.push({
+      id: 'course-admin',
+      page: 'course-admin',
+      label: '課程管理',
+      description: '課程草稿、題庫與發布設定',
+      url: cleanBaseUrl + '?page=course-admin'
+    });
+  }
+
+  return {
+    canAccessAdminNav: true,
+    webAppUrl: cleanBaseUrl,
+    items: items
   };
 }
 
 /**
  * 取得管理員快速切換 FAB 導覽設定（Default-Deny）。
- * 一律以伺服端真實 Google Session 身分透過 DASHBOARD_ALLOWED_EMAILS 驗證，
+ * 一律以伺服端真實 Google Session 身分透過 DASHBOARD_ALLOWED_EMAILS 與 COURSE_ADMIN_EMAILS 驗證，
  * 不信任前端參數，避免 USER_DEPLOYING 模式或影子免登入連結越權顯示管理入口。
  *
  * @returns {{canAccessAdminNav: boolean, webAppUrl: string, items: Array<Object>}}
@@ -6954,9 +7007,7 @@ const COURSE_QUESTION_LIMIT = 1000;
 
 function requireCourseAdmin_() {
   const email = normalizeEmail_(getCurrentUserEmail());
-  const property = PropertiesService.getScriptProperties().getProperty('COURSE_ADMIN_EMAILS');
-  const admins = String(property || '').split(/[,;\s]+/).map(normalizeEmail_);
-  if (!email || !admins.includes(email)) throw new Error('您沒有課程管理權限。');
+  if (!canAccessCourseAdmin_(email)) throw new Error('您沒有課程管理權限。');
   return email;
 }
 

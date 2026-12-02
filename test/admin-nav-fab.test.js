@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const codeSource = fs.readFileSync('code.js', 'utf8');
 const syntheticBaseUrl = 'https://script.google.com/macros/s/SYNTHETIC_DEPLOYMENT_ID/exec';
 const adminEmail = 'admin@example.test';
+const courseAdminEmail = 'course-admin@example.test';
 const learnerEmail = 'learner@example.test';
 
 // 跨 VM realm 比較時同時驗證回傳物件符合 GAS 純 JSON 序列化契約
@@ -17,6 +18,7 @@ function createGasContext(options = {}) {
   const {
     viewerEmail = '',
     allowedEmails = adminEmail,
+    courseAdminEmails = '',
     serviceUrl = syntheticBaseUrl,
     throwOnSession = false,
     throwOnServiceUrl = false,
@@ -66,8 +68,11 @@ function createGasContext(options = {}) {
       getScriptProperties() {
         return {
           getProperty(key) {
-            if (key === 'DASHBOARD_ALLOWED_EMAILS' || key === 'COURSE_ADMIN_EMAILS') {
+            if (key === 'DASHBOARD_ALLOWED_EMAILS') {
               return allowedEmails;
+            }
+            if (key === 'COURSE_ADMIN_EMAILS') {
+              return courseAdminEmails;
             }
             return '';
           }
@@ -424,8 +429,11 @@ function mountFabHarness(options = {}) {
 // 1. 後端純函式與 RPC 契約測試
 // ==========================================
 
-test('buildAdminNavigationConfig_ returns stats and mention links for allowed admin with normalized base URL', () => {
-  const { context } = createGasContext({ allowedEmails: adminEmail });
+test('buildAdminNavigationConfig_ returns stats and mention links without course-admin for DASHBOARD_ALLOWED_EMAILS only', () => {
+  const { context } = createGasContext({
+    allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail
+  });
   const result = toPlainJson(
     context.buildAdminNavigationConfig_(
       '  ADMIN@EXAMPLE.TEST  ',
@@ -449,8 +457,102 @@ test('buildAdminNavigationConfig_ returns stats and mention links for allowed ad
   assert.ok(result.items[1].label.length > 0);
 });
 
+test('buildAdminNavigationConfig_ returns course-admin only for COURSE_ADMIN_EMAILS-only user and all three for dual admin', () => {
+  const { context: courseOnlyCtx } = createGasContext({
+    allowedEmails: adminEmail,
+    courseAdminEmails: ' ; ' + courseAdminEmail.toUpperCase() + '\nother-course@example.test '
+  });
+  const courseOnlyResult = toPlainJson(
+    courseOnlyCtx.buildAdminNavigationConfig_(
+      '  ' + courseAdminEmail + '  ',
+      syntheticBaseUrl + '?page=index'
+    )
+  );
+  assert.equal(courseOnlyResult.canAccessAdminNav, true);
+  assert.equal(courseOnlyResult.webAppUrl, syntheticBaseUrl);
+  assert.deepEqual(
+    courseOnlyResult.items.map((item) => ({ id: item.id, page: item.page, url: item.url })),
+    [
+      { id: 'course-admin', page: 'course-admin', url: syntheticBaseUrl + '?page=course-admin' }
+    ]
+  );
+  assert.equal(courseOnlyResult.items[0].label, '課程管理');
+
+  // 即使 DASHBOARD_ALLOWED_EMAILS 未設定（真實 GAS 環境），純課程管理員仍只看到課程管理
+  const { context: emptyMentionCtx } = createGasContext({
+    allowedEmails: '',
+    courseAdminEmails: courseAdminEmail,
+    includeProcess: false
+  });
+  const emptyMentionResult = toPlainJson(
+    emptyMentionCtx.buildAdminNavigationConfig_(courseAdminEmail, syntheticBaseUrl)
+  );
+  assert.equal(emptyMentionResult.canAccessAdminNav, true);
+  assert.deepEqual(
+    emptyMentionResult.items.map((item) => item.page),
+    ['course-admin']
+  );
+
+  // 同時具備兩個名單權限：依序回傳 stats, mention, course-admin
+  const { context: dualAdminCtx } = createGasContext({
+    allowedEmails: adminEmail,
+    courseAdminEmails: adminEmail + ',' + courseAdminEmail
+  });
+  const dualResult = toPlainJson(
+    dualAdminCtx.buildAdminNavigationConfig_(adminEmail, syntheticBaseUrl)
+  );
+  assert.equal(dualResult.canAccessAdminNav, true);
+  assert.deepEqual(
+    dualResult.items.map((item) => ({ id: item.id, page: item.page, url: item.url })),
+    [
+      { id: 'stats', page: 'stats', url: syntheticBaseUrl + '?page=stats' },
+      { id: 'mention', page: 'mention', url: syntheticBaseUrl + '?page=mention' },
+      { id: 'course-admin', page: 'course-admin', url: syntheticBaseUrl + '?page=course-admin' }
+    ]
+  );
+});
+
+test('canAccessCourseAdmin_ and requireCourseAdmin_ enforce strict default-deny regardless of process.env', () => {
+  const { context: nodeNoCourseListCtx } = createGasContext({
+    viewerEmail: adminEmail,
+    allowedEmails: adminEmail,
+    courseAdminEmails: '',
+    includeProcess: true
+  });
+  assert.equal(nodeNoCourseListCtx.canAccessCourseAdmin_(adminEmail), false);
+  assert.equal(nodeNoCourseListCtx.canAccessCourseAdmin_(''), false);
+  assert.throws(() => nodeNoCourseListCtx.requireCourseAdmin_(), /您沒有課程管理權限/);
+
+  // 即使在 Node 環境 DASHBOARD_ALLOWED_EMAILS 為空，buildAdminNavigationConfig_ 仍不會誤放行 course-admin
+  const { context: nodeEmptyBothCtx } = createGasContext({
+    viewerEmail: adminEmail,
+    allowedEmails: '',
+    courseAdminEmails: '',
+    includeProcess: true
+  });
+  const nodeResult = toPlainJson(
+    nodeEmptyBothCtx.buildAdminNavigationConfig_(adminEmail, syntheticBaseUrl)
+  );
+  assert.equal(
+    nodeResult.items.some((item) => item.page === 'course-admin'),
+    false,
+    'course-admin must never be exposed when COURSE_ADMIN_EMAILS is unset'
+  );
+
+  const { context: allowedCourseCtx } = createGasContext({
+    viewerEmail: ' ' + courseAdminEmail.toUpperCase() + ' ',
+    allowedEmails: '',
+    courseAdminEmails: 'other@example.test; ' + courseAdminEmail
+  });
+  assert.equal(allowedCourseCtx.canAccessCourseAdmin_(courseAdminEmail), true);
+  assert.equal(allowedCourseCtx.requireCourseAdmin_(), courseAdminEmail);
+});
+
 test('buildAdminNavigationConfig_ fails closed for unauthorized users, empty email, and missing allowlist in GAS', () => {
-  const { context: allowlistCtx } = createGasContext({ allowedEmails: adminEmail });
+  const { context: allowlistCtx } = createGasContext({
+    allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail
+  });
   const unauthorized = toPlainJson(allowlistCtx.buildAdminNavigationConfig_(learnerEmail, syntheticBaseUrl));
   assert.deepEqual(unauthorized, { canAccessAdminNav: false, webAppUrl: '', items: [] });
 
@@ -458,18 +560,25 @@ test('buildAdminNavigationConfig_ fails closed for unauthorized users, empty ema
   assert.deepEqual(emptyEmail, { canAccessAdminNav: false, webAppUrl: '', items: [] });
 
   // 即使在有 process.env 的測試環境，空 Email 也一律拒絕
-  const { context: nodeCtx } = createGasContext({ allowedEmails: '', includeProcess: true });
+  const { context: nodeCtx } = createGasContext({ allowedEmails: '', courseAdminEmails: '', includeProcess: true });
   const emptyInNode = toPlainJson(nodeCtx.buildAdminNavigationConfig_('   ', syntheticBaseUrl));
   assert.deepEqual(emptyInNode, { canAccessAdminNav: false, webAppUrl: '', items: [] });
 
   // 真實 GAS 環境（無 process）且白名單未設定時 Default-Deny
-  const { context: gasNoAllowlistCtx } = createGasContext({ allowedEmails: '', includeProcess: false });
+  const { context: gasNoAllowlistCtx } = createGasContext({
+    allowedEmails: '',
+    courseAdminEmails: '',
+    includeProcess: false
+  });
   const noAllowlist = toPlainJson(gasNoAllowlistCtx.buildAdminNavigationConfig_(adminEmail, syntheticBaseUrl));
   assert.deepEqual(noAllowlist, { canAccessAdminNav: false, webAppUrl: '', items: [] });
 });
 
 test('buildAdminNavigationConfig_ fails closed for invalid, sandbox, or non-http(s) base URLs', () => {
-  const { context } = createGasContext({ allowedEmails: adminEmail });
+  const { context } = createGasContext({
+    allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail
+  });
   const badUrls = [
     '',
     '#',
@@ -486,6 +595,12 @@ test('buildAdminNavigationConfig_ fails closed for invalid, sandbox, or non-http
       { canAccessAdminNav: false, webAppUrl: '', items: [] },
       'Expected fail-closed for URL: ' + url
     );
+    const courseResult = toPlainJson(context.buildAdminNavigationConfig_(courseAdminEmail, url));
+    assert.deepEqual(
+      courseResult,
+      { canAccessAdminNav: false, webAppUrl: '', items: [] },
+      'Expected fail-closed for course admin with URL: ' + url
+    );
   }
 });
 
@@ -493,15 +608,28 @@ test('getAdminNavigationConfig uses server session identity and fails closed on 
   const { context: adminCtx } = createGasContext({
     viewerEmail: adminEmail,
     allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail,
     serviceUrl: syntheticBaseUrl + '?page=stats'
   });
-  const okResult = toPlainJson(adminCtx.getAdminNavigationConfig({ viewerEmail: learnerEmail }));
+  // 即使嘗試傳入 courseAdminEmail 參數，仍以伺服端真實 Session（僅在 DASHBOARD_ALLOWED_EMAILS）為準
+  const okResult = toPlainJson(adminCtx.getAdminNavigationConfig({ viewerEmail: courseAdminEmail }));
   assert.equal(okResult.canAccessAdminNav, true);
-  assert.equal(okResult.items.length, 2);
+  assert.deepEqual(okResult.items.map((item) => item.page), ['stats', 'mention']);
+
+  const { context: courseAdminCtx } = createGasContext({
+    viewerEmail: courseAdminEmail,
+    allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail,
+    serviceUrl: syntheticBaseUrl
+  });
+  const courseOnlyResult = toPlainJson(courseAdminCtx.getAdminNavigationConfig({ viewerEmail: adminEmail }));
+  assert.equal(courseOnlyResult.canAccessAdminNav, true);
+  assert.deepEqual(courseOnlyResult.items.map((item) => item.page), ['course-admin']);
 
   const { context: nonAdminCtx } = createGasContext({
     viewerEmail: learnerEmail,
     allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail,
     serviceUrl: syntheticBaseUrl
   });
   // 即使傳入假管理員參數也必須以伺服端 Session 為準
@@ -511,16 +639,18 @@ test('getAdminNavigationConfig uses server session identity and fails closed on 
   const { context: errCtx } = createGasContext({
     viewerEmail: adminEmail,
     allowedEmails: adminEmail,
+    courseAdminEmails: adminEmail,
     throwOnSession: true
   });
   const errResult = toPlainJson(errCtx.getAdminNavigationConfig());
   assert.deepEqual(errResult, { canAccessAdminNav: false, webAppUrl: '', items: [] });
 });
 
-test('doGet renders course-admin through createTemplateFromFile so included partials expand', () => {
+test('doGet renders course-admin only for COURSE_ADMIN_EMAILS via createTemplateFromFile', () => {
   const { context, templateCalls, htmlOutputCalls } = createGasContext({
-    viewerEmail: adminEmail,
-    allowedEmails: adminEmail
+    viewerEmail: courseAdminEmail,
+    allowedEmails: '',
+    courseAdminEmails: courseAdminEmail
   });
   context.doGet({ parameter: { page: 'course-admin' } });
   assert.ok(
@@ -531,6 +661,16 @@ test('doGet renders course-admin through createTemplateFromFile so included part
     !htmlOutputCalls.includes('course-admin'),
     'Expected course-admin not to use static createHtmlOutputFromFile'
   );
+
+  // 僅在 DASHBOARD_ALLOWED_EMAILS 但不在 COURSE_ADMIN_EMAILS 時，直接造訪仍被阻擋
+  const { context: mentionOnlyCtx, templateCalls: deniedTemplates } = createGasContext({
+    viewerEmail: adminEmail,
+    allowedEmails: adminEmail,
+    courseAdminEmails: courseAdminEmail
+  });
+  const deniedOutput = mentionOnlyCtx.doGet({ parameter: { page: 'course-admin' } });
+  assert.equal(deniedTemplates.includes('course-admin'), false);
+  assert.match(deniedOutput.getContent(), /您沒有課程管理權限/);
 });
 
 // ==========================================
@@ -621,6 +761,77 @@ test('Admin_Nav_Fab displays collapsed FAB for admin, toggles menu, marks curren
   assert.equal(harness.menu.hidden, false);
   harness.toggle.dispatchEvent({ type: 'click' });
   assert.equal(harness.menu.hidden, true);
+});
+
+test('Admin_Nav_Fab renders course-admin entry, marks current page on course-admin, and navigates via _top', () => {
+  const indexHarness = mountFabHarness({ currentPage: 'index' });
+  indexHarness.fireDomContentLoaded();
+  indexHarness.rpcCalls[0].resolve({
+    canAccessAdminNav: true,
+    webAppUrl: syntheticBaseUrl,
+    items: [
+      {
+        id: 'course-admin',
+        page: 'course-admin',
+        label: '課程管理',
+        description: '課程草稿、題庫與發布設定',
+        url: syntheticBaseUrl + '?page=course-admin'
+      }
+    ]
+  });
+
+  assert.equal(indexHarness.root.hidden, false);
+  const indexLinks = indexHarness.menu.querySelectorAll('a');
+  assert.equal(indexLinks.length, 1);
+  assert.equal(indexLinks[0].getAttribute('data-admin-nav-item'), 'course-admin');
+  assert.equal(indexLinks[0].getAttribute('aria-current'), null);
+
+  indexHarness.toggle.dispatchEvent({ type: 'click' });
+  const clickEvt = indexLinks[0].dispatchEvent({ type: 'click', button: 0 });
+  assert.equal(clickEvt.defaultPrevented, true);
+  assert.equal(indexHarness.menu.hidden, true);
+  assert.deepEqual(indexHarness.openCalls, [
+    { url: syntheticBaseUrl + '?page=course-admin', target: '_top' }
+  ]);
+
+  const courseAdminHarness = mountFabHarness({ currentPage: 'course-admin' });
+  courseAdminHarness.fireDomContentLoaded();
+  courseAdminHarness.rpcCalls[0].resolve({
+    canAccessAdminNav: true,
+    webAppUrl: syntheticBaseUrl,
+    items: [
+      {
+        id: 'stats',
+        page: 'stats',
+        label: '即時統計',
+        description: '簡易課程統計儀表板',
+        url: syntheticBaseUrl + '?page=stats'
+      },
+      {
+        id: 'mention',
+        page: 'mention',
+        label: '通知台',
+        description: '未完成通知與報表匯出',
+        url: syntheticBaseUrl + '?page=mention'
+      },
+      {
+        id: 'course-admin',
+        page: 'course-admin',
+        label: '課程管理',
+        description: '課程草稿、題庫與發布設定',
+        url: syntheticBaseUrl + '?page=course-admin'
+      }
+    ]
+  });
+
+  const adminLinks = courseAdminHarness.menu.querySelectorAll('a');
+  assert.equal(adminLinks.length, 3);
+  assert.equal(adminLinks[2].getAttribute('data-admin-nav-item'), 'course-admin');
+  assert.equal(adminLinks[2].getAttribute('aria-current'), 'page');
+  assert.equal(adminLinks[2].classList.contains('is-current'), true);
+  const badges = adminLinks[2].querySelectorAll('.admin-nav-fab-badge');
+  assert.equal(badges.length, 1);
+  assert.equal(badges[0].textContent, '目前頁面');
 });
 
 test('Admin_Nav_Fab stays hidden for unauthorized, shadow auth, RPC failure, and unsafe URLs', () => {
