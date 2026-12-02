@@ -204,7 +204,7 @@ function getCurrentUserProfile(payload) {
     console.error('讀取首頁人員資料失敗:', error);
     return {
       success: false,
-      email: fallbackEmail || '',
+      email: effectiveEmail || '',
       name: '',
       assignments: [],
       managedStations: [],
@@ -1420,7 +1420,8 @@ function getCourseCompletionStatus_(userEmail, videoTitle) {
     }));
   const attemptCount = attempts.length;
   const passes = attempts.filter((attempt) => attempt.passed);
-  const latestPassedAt = passes.map((attempt) => attempt.date).filter(Boolean).at(-1) || '';
+  const passedDates = passes.map((attempt) => attempt.date).filter(Boolean);
+  const latestPassedAt = passedDates.length ? passedDates[passedDates.length - 1] : '';
 
   if (passes.length) {
     return buildTrainingStatusSummary_('passed', {
@@ -7065,7 +7066,7 @@ function updateCourseDraft_(payload, update) {
     };
     const initialRequired = next.initialRequired ?? current?.initialRequired ?? [];
     const requiredEmails = next.requiredEmails ?? current?.requiredEmails ?? [];
-    sheet ||= SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
+    if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet(COURSE_DRAFT_SHEET);
     appendCourseVersion_(sheet, metadata, next.questions, initialRequired, requiredEmails);
     return describeCourseDraft_({ metadata, questions: next.questions, initialRequired, requiredEmails });
   } finally {
